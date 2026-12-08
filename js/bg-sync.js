@@ -1,5 +1,5 @@
 import {
-  ensureDb, persistDb, sqlQuery, sqlRun, sqlInsert, sqlExec,
+  ensureDb, persistDb, whileBusy, sqlQuery, sqlRun, sqlInsert, sqlExec,
   extractDomain, bgState, getRecursiveOpenChildren, getWinChromeId,
   renumberOrderBy, rowsModified, cfgNum, NEXT_ROOT_ORDER,
 } from './bg-db.js';
@@ -255,12 +255,10 @@ export async function initialize() {
 let adoptTimer = null;
 export function scheduleAdoption() {
   clearTimeout(adoptTimer);
-  adoptTimer = setTimeout(async () => {
-    try {
-      await ensureDb();
-      if (await adoptWindows()) { renumberOrderBy(); await persistDb(); }
-    } catch (e) { console.error('adoptWindows:', e); }
-  }, 1500);
+  adoptTimer = setTimeout(() => whileBusy(async () => {
+    await ensureDb();
+    if (await adoptWindows()) { renumberOrderBy(); await persistDb(); }
+  }).catch(e => console.error('adoptWindows:', e)), 1500);
 }
 
 // Snapshot of live Chrome ids (kind 'win' | 'tab' | 'grp') into TEMP TABLE tmp_live;
@@ -765,7 +763,7 @@ async function onTabGroupRemoved(group) {
 // ── Listeners ─────────────────────────────────────────────────────────────────
 
 function guard(fn) {
-  return (...args) => fn(...args).catch(e => console.error(fn.name + ':', e));
+  return (...args) => whileBusy(() => fn(...args)).catch(e => console.error(fn.name + ':', e));
 }
 
 chrome.windows.onCreated.addListener(guard(onWindowCreated));

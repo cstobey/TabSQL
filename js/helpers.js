@@ -47,7 +47,10 @@ export function fmtDate(ts) {
 // Nested markdown list of a subtree: url nodes become links, notes trail after an em
 // dash. Only link-breaking characters are escaped so the raw text stays readable.
 // While a search filter is active only visible descendants are included.
-export function subtreeMarkdown(rootId) {
+// extraRows: a full prefetched subtree (get_tree all) when rootId is collapsed.
+export function subtreeMarkdown(rootId, extraRows = null) {
+  const extraIdx = extraRows && buildChildIndex(extraRows);
+  const kidsOf   = id => extraIdx ? (extraIdx.get(id) ?? []) : childrenOf(id);
   const oneLine = s => String(s).replace(/\s+/g, ' ').trim();
   const mdText  = s => oneLine(s).replace(/([\\[\]])/g, '\\$1');
   const mdUrl   = u => u.replace(/[()\s]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
@@ -58,7 +61,7 @@ export function subtreeMarkdown(rootId) {
     const item  = n.url ? `[${mdText(label)}](${mdUrl(n.url)})` : mdText(label);
     const note  = n.note_text && n.note_text !== label ? ` — ${oneLine(n.note_text)}` : '';
     lines.push(`${'  '.repeat(depth)}- ${item}${note}`);
-    childrenOf(n.id)
+    kidsOf(n.id)
       .filter(c => !state.searchVisible || state.searchVisible.has(c.id))
       .forEach(c => walk(c, depth + 1));
   };
@@ -78,10 +81,33 @@ export function highlightText(text, q) {
   return result;
 }
 
-export function childrenOf(parentId) {
-  return state.allNodes.filter(n => n.parent_id == parentId).sort((a, b) => a.order_by - b.order_by);
+function buildChildIndex(rows) {
+  const idx = new Map();
+  for (const n of rows) {
+    const k = n.parent_id ?? null;
+    if (!idx.has(k)) idx.set(k, []);
+    idx.get(k).push(n);
+  }
+  for (const kids of idx.values()) kids.sort((a, b) => a.order_by - b.order_by);
+  return idx;
 }
 
+export function setNodes(rows) {
+  state.allNodes   = rows;
+  state.nodeMap    = Object.fromEntries(rows.map(n => [n.id, n]));
+  state.childIndex = buildChildIndex(rows);
+}
+
+export function mergeNodes(rows) {
+  for (const r of rows) state.nodeMap[r.id] = r;
+  setNodes(Object.values(state.nodeMap));
+}
+
+export function childrenOf(parentId) {
+  return state.childIndex.get(parentId ?? null) ?? [];
+}
+
+// Loaded descendants only; collapsed subtrees aren't in the cache.
 export function allDescendantIds(nodeId) {
   const ids = new Set([nodeId]);
   const queue = [nodeId];
@@ -90,10 +116,4 @@ export function allDescendantIds(nodeId) {
     childrenOf(pid).forEach(c => { ids.add(c.id); queue.push(c.id); });
   }
   return ids;
-}
-
-export function recomputeDupUrls() {
-  const urlCounts = {};
-  for (const n of state.allNodes) if (n.url) urlCounts[n.url] = (urlCounts[n.url] || 0) + 1;
-  state.dupUrls = new Set(Object.keys(urlCounts).filter(u => urlCounts[u] > 1));
 }

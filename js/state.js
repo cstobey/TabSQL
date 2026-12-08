@@ -1,13 +1,13 @@
 // Shared mutable state — imported by all tree.js modules
 export const state = {
-  allNodes:       [],
+  allNodes:       [],            // loaded rows only: expanded subtrees + search hits (get_tree / search)
   nodeMap:        {},
-  collapsed:      new Set(),
+  childIndex:     new Map(),     // parent_id (null = root) → loaded children sorted by order_by
   selected:       null,
   dragSrcId:      null,
+  dragSubtree:    null,          // { id, rows } prefetched on mousedown for collapsed drag sources
   allTags:        [],
   nodeTagsMap:    {},
-  dupUrls:        new Set(),
   tagPickerNodeId: null,
   searchVisible:  null,          // Set of visible node ids while a search filter is active
   dateFormat:     'MM-DD h:mm A',

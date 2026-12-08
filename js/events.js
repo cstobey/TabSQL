@@ -1,6 +1,6 @@
 import { state } from './state.js';
 import { db } from './db-api.js';
-import { escHtml, setStatus, nodeLabel, childrenOf, allDescendantIds, recomputeDupUrls, subtreeMarkdown } from './helpers.js';
+import { escHtml, setStatus, nodeLabel, childrenOf, allDescendantIds, mergeNodes, subtreeMarkdown } from './helpers.js';
 import { syncFocusState, applyFocusHighlights } from './focus.js';
 import { load, render } from './render.js';
 import { openTagPicker } from './tags.js';
@@ -20,8 +20,7 @@ treeEl.addEventListener('click', e => {
   const n  = state.nodeMap[id];
 
   if (e.target.classList.contains('toggle')) {
-    if (state.collapsed.has(id)) state.collapsed.delete(id); else state.collapsed.add(id);
-    render(state.allNodes, document.getElementById('search').value).catch(console.error);
+    toggleCollapsed(n).catch(console.error);
     return;
   }
 
@@ -50,6 +49,15 @@ treeEl.addEventListener('click', e => {
     }
   }
 });
+
+// Collapse state lives in node.is_collapsed; expanding fetches the now-visible subtree.
+async function toggleCollapsed(n) {
+  const collapse = n.is_collapsed ? 0 : 1;
+  await db.upsertNode({ id: n.id, is_collapsed: collapse });
+  n.is_collapsed = collapse;
+  if (!collapse) mergeNodes((await db.send('get_tree', { rootId: n.id }))?.rows ?? []);
+  await render(state.allNodes, document.getElementById('search').value);
+}
 
 // ── Action buttons ────────────────────────────────────────────────────────────
 
@@ -142,19 +150,12 @@ treeEl.addEventListener('click', async e => {
 // so the resulting Chrome events find nothing; tabs close before the window so an
 // emptied window closes itself and the windows.remove is just a fallback.
 async function deleteSubtree(n) {
-  const descIds = allDescendantIds(n.id);
-  const closeTabs = [...descIds].map(d => state.nodeMap[d])
-    .filter(x => x?.node_type === 'tab' && x.is_open && x.chrome_id)
-    .map(x => x.chrome_id);
-  await db.deleteNode(n.id);
+  const { closeTabs = [] } = await db.deleteNode(n.id) ?? {};
   if (closeTabs.length) { try { await chrome.tabs.remove(closeTabs); } catch {} }
   if (n.node_type === 'win' && n.is_open && n.chrome_id) {
     try { await chrome.windows.remove(n.chrome_id); } catch {}
   }
-  state.allNodes = state.allNodes.filter(x => !descIds.has(x.id));
-  state.nodeMap  = Object.fromEntries(state.allNodes.map(x => [x.id, x]));
-  recomputeDupUrls();
-  await render(state.allNodes, document.getElementById('search').value);
+  await load();
 }
 
 // ── Context menu ──────────────────────────────────────────────────────────────
@@ -190,7 +191,10 @@ ctx.addEventListener('click', async e => {
   if (action === 'open' && n?.url) {
     chrome.tabs.create({ url: n.url });
   } else if (action === 'open-all') {
-    for (const k of childrenOf(state.selected)) if (k.url) chrome.tabs.create({ url: k.url });
+    const pid = state.selected;
+    const r = await db.send('get_tree', { rootId: pid });
+    const kids = (r?.rows ?? []).filter(k => k.parent_id === pid).sort((a, b) => a.order_by - b.order_by);
+    for (const k of kids) if (k.url) chrome.tabs.create({ url: k.url });
   } else if (action === 'copy-url' && n?.url) {
     await navigator.clipboard.writeText(n.url);
   } else if (action === 'copy-title') {
@@ -210,13 +214,26 @@ ctx.addEventListener('click', async e => {
 
 let dropState = null;
 
+// dragstart must set its data synchronously, but a collapsed node's subtree isn't
+// loaded — fetch it on mousedown, which precedes dragstart by at least a mouse move.
+treeEl.addEventListener('mousedown', e => {
+  state.dragSubtree = null;
+  const id = +e.target.closest('.node')?.dataset.id;
+  const n  = state.nodeMap[id];
+  if (!n?.is_collapsed || !n.child_count || state.searchVisible) return;
+  db.send('get_tree', { rootId: id, all: true })
+    .then(r => { state.dragSubtree = { id, rows: r?.rows ?? [] }; })
+    .catch(console.error);
+});
+
 treeEl.addEventListener('dragstart', e => {
   const node = e.target.closest('.node');
   if (!node) return;
   state.dragSrcId = +node.dataset.id;
+  const extra = state.dragSubtree?.id === state.dragSrcId ? state.dragSubtree.rows : null;
   // In-tree drops read state.dragSrcId; text/plain is for drops into external editors
   e.dataTransfer.effectAllowed = 'copyMove';
-  e.dataTransfer.setData('text/plain', subtreeMarkdown(state.dragSrcId));
+  e.dataTransfer.setData('text/plain', subtreeMarkdown(state.dragSrcId, extra));
   setTimeout(() => node.classList.add('dragging'), 0);
 });
 
@@ -276,8 +293,11 @@ treeEl.addEventListener('drop', async e => {
   treeEl.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
   const { parentId } = dropState;
   dropState = null;
+  // Append. A collapsed parent's children aren't loaded; child_count is past its last packed order_by.
+  const parent   = parentId == null ? null : state.nodeMap[parentId];
   const siblings = childrenOf(parentId).filter(n => n.id !== state.dragSrcId);
-  const orderBy = siblings.length > 0 ? siblings[siblings.length - 1].order_by + 1 : 0;
+  const orderBy  = parent?.is_collapsed ? parent.child_count
+                 : siblings.length > 0 ? siblings[siblings.length - 1].order_by + 1 : 0;
   await db.moveNode(state.dragSrcId, parentId, orderBy);
   state.dragSrcId = null;
   load();

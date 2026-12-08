@@ -193,8 +193,9 @@ async function importTabOutliner(text) {
   const raw = JSON.parse(text);
   if (!Array.isArray(raw)) throw new Error('Expected a JSON array');
 
-  const pathToId   = {};
+  const pathToIdx  = {};
   const posCounter = {};
+  const nodes      = [];
 
   for (const item of raw) {
     if (!Array.isArray(item)) continue;
@@ -210,14 +211,14 @@ async function importTabOutliner(text) {
     if (posCounter[parentKey] === undefined) posCounter[parentKey] = 0;
 
     const node = parseTabOutlinerNode(item[1]);
-    node.parent_id = pathToId[parentKey] ?? null;
+    node.parent    = pathToIdx[parentKey] ?? null;
     node.position  = posCounter[parentKey];
     node.order_by  = posCounter[parentKey]++;
 
-    const cleaned = Object.fromEntries(Object.entries(node).filter(([, v]) => v != null));
-    const result  = await db.send('upsert_node', { node: cleaned });
-    pathToId[pathKey] = result?.id;
+    pathToIdx[pathKey] = nodes.length;
+    nodes.push(Object.fromEntries(Object.entries(node).filter(([k, v]) => v != null || k === 'parent')));
   }
+  await db.send('import_nodes', { nodes }, 120000);
 }
 
 // ── TabOutliner export ────────────────────────────────────────────────────────
@@ -265,11 +266,7 @@ async function exportTabOutliner() {
 // ── SQL import ────────────────────────────────────────────────────────────────
 
 async function importSQL(text) {
-  const stripped   = text.replace(/\/\*[\s\S]*?\*\//g, '');
-  const statements = stripped.split(';').map(s => s.trim()).filter(Boolean);
-  for (const sql of statements) {
-    await db.send('exec_raw', { sql });
-  }
+  await db.send('exec_raw', { sql: text }, 120000);
 }
 
 // ── SQL export ────────────────────────────────────────────────────────────────

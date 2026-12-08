@@ -1,32 +1,29 @@
 import { state } from './state.js';
 import { db } from './db-api.js';
-import { escHtml, setStatus, nodeIcon, nodeLabel, highlightText, childrenOf, fmtDate } from './helpers.js';
+import { escHtml, setStatus, nodeIcon, nodeLabel, highlightText, childrenOf, fmtDate, setNodes, mergeNodes } from './helpers.js';
 import { syncFocusState, applyFocusHighlights } from './focus.js';
 
 export async function load() {
   setStatus('Loading…');
   try {
     await syncFocusState();
-    const [all, tagsR, nodeTagsR] = await Promise.all([
-      db.query('SELECT * FROM node ORDER BY parent_id NULLS FIRST, order_by'),
+    const [tree, tagsR, nodeTagsR] = await Promise.all([
+      db.send('get_tree'),
       db.send('get_tags'),
       db.send('get_all_node_tags'),
     ]);
-    state.allNodes = all?.rows ?? [];
-    state.nodeMap  = Object.fromEntries(state.allNodes.map(n => [n.id, n]));
-    const urlCounts = {};
-    for (const n of state.allNodes) if (n.url) urlCounts[n.url] = (urlCounts[n.url] || 0) + 1;
-    state.dupUrls = new Set(Object.keys(urlCounts).filter(u => urlCounts[u] > 1));
+    setNodes(tree?.rows ?? []);
     state.allTags  = tagsR?.rows ?? [];
     state.nodeTagsMap = {};
     for (const nt of (nodeTagsR?.rows ?? [])) {
       if (!state.nodeTagsMap[nt.node_id]) state.nodeTagsMap[nt.node_id] = [];
       state.nodeTagsMap[nt.node_id].push({ id: nt.id, name: nt.name, color: nt.color });
     }
-    render(state.allNodes);
-    const openTabs = state.allNodes.filter(n => n.node_type === 'tab' && n.is_open === 1).length;
-    const openWins = state.allNodes.filter(n => n.node_type === 'win' && n.is_open === 1).length;
-    setStatus(`${state.allNodes.length} nodes · ${openTabs} open tab${openTabs !== 1 ? 's' : ''} · ${openWins} window${openWins !== 1 ? 's' : ''}`);
+    const q = document.getElementById('search').value.trim();
+    await render(state.allNodes, q);
+    if (q) return;  // render already set the result count
+    const { nodes = 0, open_tabs: openTabs = 0, open_wins: openWins = 0 } = tree?.stats ?? {};
+    setStatus(`${nodes} nodes · ${openTabs} open tab${openTabs !== 1 ? 's' : ''} · ${openWins} window${openWins !== 1 ? 's' : ''}`);
   } catch(e) {
     setStatus('Error: ' + e.message);
     console.error(e);
@@ -46,10 +43,11 @@ export function buildTree(parentId = null, depth = 0, searchOpts = null) {
   if (!children.length) return '';
 
   return children.map(n => {
-    const allKids = childrenOf(n.id);
-    const visKids = searchOpts ? allKids.filter(k => searchOpts.visibleIds.has(k.id)) : allKids;
-    const hasKids = visKids.length > 0;
-    const isColl  = searchOpts ? false : state.collapsed.has(n.id);
+    const kidCount = searchOpts
+      ? childrenOf(n.id).filter(k => searchOpts.visibleIds.has(k.id)).length
+      : n.child_count;
+    const hasKids = kidCount > 0;
+    const isColl  = searchOpts ? false : !!n.is_collapsed;
     const isOpen  = n.is_open === 1;
     const indent  = depth * 16;
     const label   = nodeLabel(n);
@@ -58,7 +56,7 @@ export function buildTree(parentId = null, depth = 0, searchOpts = null) {
 
     const winType = n.node_type === 'win' && n.relicons && n.relicons !== 'normal'
       ? `<span class="badge" style="color:var(--accent);opacity:.7">${escHtml(n.relicons)}</span>` : '';
-    const badge   = hasKids ? `<span class="badge">${visKids.length}</span>` : '';
+    const badge   = hasKids ? `<span class="badge">${kidCount}</span>` : '';
     const toggle  = hasKids
       ? `<span class="toggle">${isColl ? '▶' : '▼'}</span>`
       : `<span class="toggle"></span>`;
@@ -71,7 +69,7 @@ export function buildTree(parentId = null, depth = 0, searchOpts = null) {
     const labelHtml = searchOpts ? highlightText(label, searchOpts.q) : escHtml(label);
     const noteText  = n.note_text || '';
     const noteHtml  = searchOpts ? highlightText(noteText, searchOpts.q) : escHtml(noteText);
-    const isDup     = n.url && state.dupUrls.has(n.url);
+    const isDup     = !!n.is_dup;
     const dupIndicator   = isDup       ? `<span class="dup-dot" title="Duplicate URL"></span>` : '';
     const savedIndicator = n.is_saved && (isTab || n.node_type === 'win')
       ? `<span class="saved-dot" title="Saved"></span>` : '';
@@ -139,6 +137,7 @@ export async function render(nodes, filter = '') {
   const closeSearchBtn = document.getElementById('btn-close-search');
   if (filter) {
     const r = await db.send('search', { q: filter });
+    mergeNodes(r?.rows ?? []);
     const matchedCount = r?.matchedCount ?? 0;
     const visibleIds = new Set(r?.visibleIds ?? []);
     state.searchVisible = visibleIds;

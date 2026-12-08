@@ -21,3 +21,6 @@ loadQuickQueries().then(() => {
 loadSqlSchema().catch(console.error);
 
 loadTheme().then(theme => buildColorGrid(theme)).catch(console.error);
+
+// Fire-and-forget: the page can't await during unload (reload, close, extension reload).
+addEventListener('pagehide', () => chrome.runtime.sendMessage({ to: 'background', cmd: 'flush_db' }).catch(() => {}));

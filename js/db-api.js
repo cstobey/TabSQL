@@ -1,7 +1,7 @@
 export const db = {
-  async send(cmd, payload = {}) {
+  async send(cmd, payload = {}, timeoutMs = 8000) {
     return new Promise((res, rej) => {
-      const timer = setTimeout(() => rej(new Error('background not responding')), 8000);
+      const timer = setTimeout(() => rej(new Error('background not responding')), timeoutMs);
       chrome.runtime.sendMessage({ to: 'background', cmd, payload }, r => {
         clearTimeout(timer);
         if (chrome.runtime.lastError) rej(new Error(chrome.runtime.lastError.message));

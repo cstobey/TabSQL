@@ -1,5 +1,5 @@
 import {
-  ensureDb, persistDb, sqlQuery, sqlRun, sqlInsert, sqlExec,
+  ensureDb, persistDb, flushDb, whileBusy, sqlQuery, sqlRun, sqlInsert, sqlExec, inTransaction,
   extractDomain, buildSearchWhere, DEFAULT_QUICK_QUERIES, bgState,
   getWinChromeId, getRecursiveOpenChildren, renumberOrderBy, rowsModified, NEXT_ROOT_ORDER,
 } from './js/bg-db.js';
@@ -8,6 +8,12 @@ import { initialize, resync, dedupeWindows, cascadeChildrenToChrome } from './js
 import './js/bg-popup.js';
 
 const LEAF_TABS = `node_type='tab' AND url != '' AND id NOT IN (SELECT DISTINCT parent_id FROM node WHERE parent_id IS NOT NULL)`;
+
+// Sidebar row shape. The sidebar only holds expanded subtrees, so child_count drives
+// toggles/badges for unloaded kids and is_dup is computed over the whole table.
+const TREE_COLS = `n.*,
+  (SELECT COUNT(*) FROM node c WHERE c.parent_id = n.id) AS child_count,
+  n.url IN (SELECT url FROM node WHERE url IS NOT NULL GROUP BY url HAVING COUNT(*) > 1) AS is_dup`;
 
 // ---------------------------------------------------------------------------
 // Message handler
@@ -46,13 +52,40 @@ async function handleMessage(cmd, payload) {
           WITH RECURSIVE d(id) AS (
             SELECT ${id} UNION ALL SELECT n.id FROM node n JOIN d ON n.parent_id = d.id
           ) SELECT id FROM d;
+      `);
+      const closeTabs = sqlQuery(
+        `SELECT chrome_id FROM node WHERE id IN (SELECT id FROM tmp_doomed)
+           AND node_type='tab' AND is_open=1 AND chrome_id IS NOT NULL`).map(r => r.chrome_id);
+      sqlExec(`
         DELETE FROM node_tag     WHERE node_id     IN (SELECT id FROM tmp_doomed);
         DELETE FROM win_auto_tag WHERE win_node_id IN (SELECT id FROM tmp_doomed);
         DELETE FROM node         WHERE id          IN (SELECT id FROM tmp_doomed);
         DROP TABLE tmp_doomed;
       `);
       await persistDb();
-      return { ok: true };
+      return { ok: true, closeTabs };
+    }
+
+    // Visible rows: descends into a node's children only while it's expanded, unless
+    // `all` (whole subtree — drag-out markdown, open-all). No rootId = whole tree + stats.
+    case 'get_tree': {
+      const root = payload?.rootId ?? null;
+      const rows = sqlQuery(
+        `WITH RECURSIVE t(id, is_collapsed) AS (
+           SELECT id, is_collapsed FROM node WHERE parent_id IS ?
+           UNION ALL
+           SELECT n.id, n.is_collapsed FROM node n JOIN t ON n.parent_id = t.id WHERE ? OR t.is_collapsed = 0
+         )
+         SELECT ${TREE_COLS} FROM t JOIN node n ON n.id = t.id`,
+        [root, payload?.all ? 1 : 0]
+      );
+      if (root != null) return { ok: true, rows };
+      const stats = sqlQuery(
+        `SELECT COUNT(*) AS nodes,
+                COALESCE(SUM(node_type='tab' AND is_open=1), 0) AS open_tabs,
+                COALESCE(SUM(node_type='win' AND is_open=1), 0) AS open_wins
+         FROM node`)[0];
+      return { ok: true, rows, stats };
     }
 
     // TabSQL-initiated move: the whole subtree follows in Chrome (cascade). The node
@@ -109,11 +142,13 @@ async function handleMessage(cmd, payload) {
            UNION
            SELECT n.parent_id, 0 FROM node n JOIN visible v ON n.id = v.id WHERE n.parent_id IS NOT NULL
          )
-         SELECT id, MAX(is_matched) AS is_matched FROM visible GROUP BY id`,
+         SELECT ${TREE_COLS}, v.is_matched
+         FROM (SELECT id, MAX(is_matched) AS is_matched FROM visible GROUP BY id) v
+         JOIN node n ON n.id = v.id`,
         params
       );
       const matchedCount = rows.filter(r => r.is_matched).length;
-      return { ok: true, matchedCount, visibleIds: rows.map(r => r.id) };
+      return { ok: true, matchedCount, visibleIds: rows.map(r => r.id), rows };
     }
 
     case 'pre_open_tab':
@@ -212,9 +247,31 @@ async function handleMessage(cmd, payload) {
       return { ok: true };
 
     case 'exec_raw': {
-      sqlExec(payload.sql);
+      inTransaction(() => sqlExec(payload.sql));
       await persistDb();
       return { ok: true };
+    }
+
+    // Bulk import: one transaction and one persist. Per-node upsert_node messages
+    // re-export the whole DB each time, which is quadratic in archive size.
+    // nodes: parent-before-child, `parent` = index of the parent in nodes (null = root).
+    case 'import_nodes': {
+      const ids = [];
+      const rootBase = +sqlQuery(`SELECT ${NEXT_ROOT_ORDER} AS b`)[0].b;
+      inTransaction(() => {
+        for (const { parent, ...node } of payload.nodes) {
+          node.parent_id = parent == null ? null : ids[parent];
+          if (parent == null) node.order_by += rootBase;
+          if (node.url) node.domain = extractDomain(node.url);
+          const cols = Object.keys(node);
+          ids.push(sqlInsert(
+            `INSERT INTO node (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+            cols.map(c => node[c])
+          ));
+        }
+      });
+      await persistDb();
+      return { ok: true, count: ids.length };
     }
 
     case 'seed_default_queries': {
@@ -504,11 +561,16 @@ async function handleMessage(cmd, payload) {
 
     case 'resync': {
       await resync();
+      flushDb();
       if (!payload?.dedupe) return { ok: true };
       const merged = await dedupeWindows();
       if (merged) { renumberOrderBy(); await persistDb(); }
       return { ok: true, merged };
     }
+
+    case 'flush_db':
+      flushDb();
+      return { ok: true };
 
     default:
       throw new Error(`Unknown command: ${cmd}`);
@@ -517,7 +579,7 @@ async function handleMessage(cmd, payload) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.to !== 'background') return;
-  handleMessage(msg.cmd, msg.payload)
+  whileBusy(() => handleMessage(msg.cmd, msg.payload))
     .then(r  => sendResponse({ ok: true,  data: r }))
     .catch(e => sendResponse({ ok: false, error: e.message }));
   return true;
@@ -527,4 +589,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // Boot
 // ---------------------------------------------------------------------------
 
-initialize().catch(e => console.error('TabSQL boot error:', e));
+whileBusy(initialize).catch(e => console.error('TabSQL boot error:', e));
+
+// Best effort: Chrome doesn't wait for the async IndexedDB write before unloading.
+chrome.runtime.onSuspend.addListener(flushDb);

@@ -25,15 +25,44 @@ let SQL     = null;
 let db      = null;
 let dbReady = null;
 
+// ── Persistence: whole-file image in IndexedDB ───────────────────────────────
+
+const IDB_STORE = 'db';
+const IDB_KEY   = 'main';
+const LEGACY_KEY = 'tabsql_db_v1';
+const PERSIST_DELAY_MS = 1000;
+
+let idb = null;
+function openIdb() {
+  return idb ??= new Promise((res, rej) => {
+    const req = indexedDB.open('tabsql', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(IDB_STORE);
+    req.onsuccess = () => res(req.result);
+    req.onerror   = () => rej(req.error);
+  });
+}
+
+async function idbTx(mode, fn) {
+  const conn = await openIdb();
+  return new Promise((res, rej) => {
+    const tx  = conn.transaction(IDB_STORE, mode);
+    const req = fn(tx.objectStore(IDB_STORE));
+    tx.oncomplete = () => res(req.result);
+    tx.onerror = tx.onabort = () => rej(tx.error);
+  });
+}
+
 async function _initDb() {
   SQL = await initSqlJs({ locateFile: () => chrome.runtime.getURL('sql-wasm.wasm') });
-  const stored = await chrome.storage.local.get('tabsql_db_v1');
-  if (stored['tabsql_db_v1']) {
-    db = new SQL.Database(new Uint8Array(stored['tabsql_db_v1']));
-  } else {
-    db = new SQL.Database();
-  }
+  let bytes = await idbTx('readonly', s => s.get(IDB_KEY));
+  const legacy = !bytes && (await chrome.storage.local.get(LEGACY_KEY))[LEGACY_KEY];
+  if (legacy) bytes = new Uint8Array(legacy);
+  db = new SQL.Database(bytes);
   applySchema();
+  if (legacy) {
+    await idbTx('readwrite', s => s.put(db.export(), IDB_KEY));
+    await chrome.storage.local.remove(LEGACY_KEY);
+  }
 }
 
 export async function ensureDb() {
@@ -42,10 +71,35 @@ export async function ensureDb() {
   await dbReady;
 }
 
-export async function persistDb() {
-  if (!db) return;
-  const data = db.export();
-  await chrome.storage.local.set({ tabsql_db_v1: Array.from(data) });
+// sql.js export() closes and reopens the DB, dropping TEMP tables; handlers keep
+// some (tmp_node in resync) alive across awaits, so a save never runs mid-handler.
+let busy = 0, dirty = false, flushPending = false;
+export async function whileBusy(fn) {
+  busy++;
+  try { return await fn(); }
+  finally { if (!--busy && flushPending) flushDb(); }
+}
+
+// Debounced: event bursts share one save. Well under Chrome's 30s idle-kill window.
+let persistTimer = null;
+export function persistDb() {
+  dirty = true;
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(flushDb, PERSIST_DELAY_MS);
+}
+
+// Saves now, or as soon as the last in-flight handler finishes.
+export function flushDb() {
+  clearTimeout(persistTimer);
+  persistTimer = null;
+  if (busy) { flushPending = true; return; }
+  flushPending = false;
+  if (!dirty || !db) return;
+  dirty = false;
+  idbTx('readwrite', s => s.put(db.export(), IDB_KEY)).catch(e => {
+    dirty = true;
+    console.error('persistDb:', e);
+  });
 }
 
 export function sqlQuery(sql, params = []) {
@@ -70,6 +124,12 @@ export function sqlInsert(sql, params = []) {
 
 export function sqlExec(sql) {
   db.exec(sql);
+}
+
+export function inTransaction(fn) {
+  db.exec('BEGIN');
+  try { fn(); db.exec('COMMIT'); }
+  catch (e) { db.exec('ROLLBACK'); throw e; }
 }
 
 export function extractDomain(url) {

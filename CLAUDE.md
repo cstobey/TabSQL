@@ -22,7 +22,7 @@ Chrome extension (Manifest V3) that manages browser tabs in a persistent tree vi
 | `js/bg-popup.js` | `openOrFocusPopup`, `onBoundsChanged` (saves popup geometry to config), toolbar/command listeners. |
 | `js/state.js` | Exports a single `state` object holding all shared mutable UI state. |
 | `js/db-api.js` | Exports `db` — the sidebar-side message wrapper (`db.send`, `db.query`, etc.). |
-| `js/helpers.js` | Pure helpers: `escHtml`, `nodeIcon`, `nodeLabel`, `fmtDate`, `subtreeMarkdown`, `highlightText`, `childrenOf`, `allDescendantIds`, `recomputeDupUrls`, `setStatus`. |
+| `js/helpers.js` | Pure helpers: `escHtml`, `nodeIcon`, `nodeLabel`, `fmtDate`, `subtreeMarkdown`, `highlightText`, `setNodes`/`mergeNodes` (node cache + `childIndex`), `childrenOf`, `allDescendantIds` (loaded only), `setStatus`. |
 | `js/focus.js` | `syncFocusState`, `applyFocusHighlights`. |
 | `js/render.js` | `buildTree`, `render`, `load`, `loadTags`. |
 | `js/events.js` | All DOM event listeners: tree clicks, action buttons, context menu, drag/drop, search, toolbar, live Chrome events, config section expand/collapse. |
@@ -40,7 +40,7 @@ id            INTEGER PK AUTOINCREMENT
 parent_id     INTEGER → node(id)
 node_type     TEXT  -- 'win' | 'tab' | 'group' | 'textnote' | 'split'
 position      INTEGER  -- Chrome tab index (mirror of live Chrome state)
-is_collapsed  INTEGER (0/1)
+is_collapsed  INTEGER (0/1)  -- tree collapse state (sidebar lazy-loads only expanded subtrees); live groups mirror Chrome's group collapse
 is_open       INTEGER (0/1)  -- live in Chrome right now (chrome_id set)
 is_saved      INTEGER (0/1)  -- sticky "keep this node" flag, ORTHOGONAL to is_open
 is_pinned     INTEGER (0/1)
@@ -224,9 +224,13 @@ All messages: `{ to: 'background', cmd, payload }` → response `{ ok, data }` o
 |---|---|---|
 | `bulk_exec` | `{ sql }` | `{ rows }` |
 | `upsert_node` | `{ node }` | `{ id }` — inserts without `parent_id` land at the root level |
-| `delete_node` | `{ id }` | cascade-deletes all descendants + node_tag/win_auto_tag cleanup (recursive CTE, one exec) |
+| `import_nodes` | `{ nodes[] }` | `{ count }` — bulk insert in one transaction + one persist; each node's `parent` is an index into `nodes` (parents first, null = root) |
+| `flush_db` | — | saves the DB now instead of after the debounce (sent on sidebar `pagehide`) |
+| `exec_raw` | `{ sql }` | multi-statement `db.exec` in one transaction (SQL import) |
+| `delete_node` | `{ id }` | `{ closeTabs }` — cascade-deletes all descendants + node_tag/win_auto_tag cleanup (recursive CTE); returns open tab chrome ids in the subtree for the sidebar to close |
+| `get_tree` | `{ rootId?, all? }` | `{ rows, stats? }` — sidebar rows (`node.*` + `child_count`, `is_dup`): children of `rootId` (null = root level), descending only into expanded nodes unless `all`; `stats` (`nodes`, `open_tabs`, `open_wins`) when no `rootId` |
 | `move_node` | `{ id, parent_id, order_by }` | TabSQL-side move: chrome-moves the tab and cascades open descendants |
-| `search` | `{ q }` | `{ matchedCount, visibleIds }` — supports field-prefix syntax |
+| `search` | `{ q }` | `{ matchedCount, visibleIds, rows }` — supports field-prefix syntax; `rows` (get_tree shape) cover matches + ancestors so collapsed hits can render |
 | `pre_open_tab` | `{ nodeId, url }` | sets pendingAdopt |
 | `open_saved_window` | `{ winNodeId }` | reopens all saved descendant tabs (DFS order) into a new window; nodes keep is_saved=1 |
 | `save_window` | `{ winNodeId }` | marks win + all descendant tabs saved, then closes the Chrome window |
@@ -280,8 +284,11 @@ const db = {
 ### Focus highlighting
 `focusState` tracks `activeTabChromeIds` (one per open window) and `focusedWinChromeId`. `syncFocusState()` polls `chrome.windows.getAll` on load and manual refresh. `chrome.tabs.onActivated` and `chrome.windows.onFocusChanged` update state surgically. `applyFocusHighlights()` adds/removes `.focus-active` class. Configurable via `--focus-bg` CSS variable.
 
+### Lazy-loaded tree
+The sidebar caches only visible rows: `load()` calls `get_tree` (expanded subtrees only), `render` merges `search` rows, and expanding a node (`toggleCollapsed` → `is_collapsed=0` + `get_tree {rootId}`) merges its subtree. `state.allNodes`/`nodeMap`/`childIndex` are that cache — never assume a node's descendants are loaded. Toggles/badges use `child_count`; deletes close tabs from `delete_node`'s `closeTabs`; drag-out markdown of a collapsed node uses a subtree prefetched on `mousedown` (`state.dragSubtree`); drop onto a collapsed parent appends at `child_count`.
+
 ### Duplicate URL indicator
-`dupUrls` Set is computed in `load()` and after any delete. Duplicate nodes show a colored circle (`.dup-dot`) prepended before the icon, colored `--dup-url`.
+`is_dup` comes from SQL per row (whole-table URL count). Duplicate nodes show a colored circle (`.dup-dot`) prepended before the icon, colored `--dup-url`.
 
 ### Saved indicator
 Saved tabs/windows show a green circle (`.saved-dot`, colored `--saved-tab`) before the icon, whether open or closed. Icons key off `is_open` (`⬤`/`·`, `🪟`/`📁`). The context menu has "Toggle saved"; the 💾 button marks saved then closes (the sticky flag keeps the node).
@@ -339,4 +346,4 @@ Debounced `load()` call (600ms) triggered by Chrome tab/window events and after 
 - SQLite gotcha: correlated subqueries in an UPDATE see rows the same statement already modified — snapshot ranks into a temp table first (see `renumberOrderBy`)
 - sql.js `bind` takes EITHER a positional array or an all-named object (`:name`) — never mix `?` with named params in one statement
 - Service workers are terminated by Chrome when idle and restart on next event — `initialize()` must be idempotent; a `chrome.storage.session` marker distinguishes SW restarts (chrome_ids valid) from browser restarts (all chrome_ids invalid, nulled before resync)
-- `chrome.storage.local` holds the serialized DB as a plain array; exported via `db.export()` on every write
+- The DB image lives in IndexedDB (`tabsql` / store `db` / key `main`) as a `Uint8Array`; a legacy `chrome.storage.local` `tabsql_db_v1` number array is migrated once at init. `persistDb()` is a 1s debounce (sync, no need to await); `flushDb()` skips the debounce (sidebar `pagehide` → `flush_db`, manual ↺ `resync`, `runtime.onSuspend`), no-ops when nothing changed, and defers to the end of the last in-flight handler; the save runs `db.export()`, which closes and reopens the sql.js DB and drops TEMP tables, so it's deferred while any `whileBusy` entry point (message handler, `guard`ed Chrome listener, `initialize`, `scheduleAdoption`) is in flight. New async entry points that touch TEMP tables across an `await` must be wrapped in `whileBusy`. sql.js can't save incrementally: `export()` always copies the whole file.
