@@ -1,6 +1,6 @@
 import { state } from './state.js';
 import { db } from './db-api.js';
-import { escHtml, setStatus, nodeLabel, childrenOf, allDescendantIds, mergeNodes, subtreeMarkdown, parseTs } from './helpers.js';
+import { escHtml, setStatus, nodeLabel, childrenOf, allDescendantIds, subtreeMarkdown, parseTs } from './helpers.js';
 import { syncFocusState, applyFocusHighlights } from './focus.js';
 import { load, render, noteRowHtml, actionsHtml } from './render.js';
 import { openTagPicker } from './tags.js';
@@ -32,29 +32,25 @@ treeEl.addEventListener('click', e => {
     if (n?.node_type === 'win' && n.is_open && n?.chrome_id) {
       chrome.windows.update(n.chrome_id, { focused: true });
     } else if (n?.node_type === 'win' && !n.is_open) {
-      db.send('open_saved_window', { winNodeId: n.id })
-        .then(() => scheduleRefresh())
-        .catch(console.error);
+      db.send('open_saved_window', { winNodeId: n.id }).catch(console.error);
     } else if (n?.is_open && n?.chrome_id) {
       chrome.tabs.get(n.chrome_id).then(tab => {
         chrome.tabs.update(n.chrome_id, { active: true });
         chrome.windows.update(tab.windowId, { focused: true });
       }).catch(() => {
-        if (n.node_type === 'tab' && n.url) db.openSavedTab(n.id).then(scheduleRefresh).catch(console.error);
+        if (n.node_type === 'tab' && n.url) db.openSavedTab(n.id).catch(console.error);
       });
     } else if (n?.node_type === 'tab' && !n.is_open && n?.url) {
-      db.openSavedTab(n.id).then(scheduleRefresh).catch(console.error);
+      db.openSavedTab(n.id).catch(console.error);
     }
   }
 });
 
-// Collapse state lives in node.is_collapsed; expanding fetches the now-visible subtree.
+// Collapse state lives in node.is_collapsed; the change push (patch.js) re-renders the
+// row and loads the subtree when expanding. The cached row isn't touched here: the
+// patch diffs against it.
 async function toggleCollapsed(n) {
-  const collapse = n.is_collapsed ? 0 : 1;
-  await db.upsertNode({ id: n.id, is_collapsed: collapse });
-  n.is_collapsed = collapse;
-  if (!collapse) mergeNodes((await db.send('get_tree', { rootId: n.id }))?.rows ?? []);
-  await render(state.allNodes, document.getElementById('search').value);
+  await db.upsertNode({ id: n.id, is_collapsed: n.is_collapsed ? 0 : 1 });
 }
 
 // ── Action buttons ────────────────────────────────────────────────────────────
@@ -110,26 +106,22 @@ treeEl.addEventListener('click', async e => {
     if (n.is_open && n.chrome_id) {
       try { await chrome.tabs.remove(n.chrome_id); } catch {}
     }
-    scheduleRefresh();
     return;
   }
 
   if (btn.classList.contains('act-save-win')) {
     await db.send('save_window', { winNodeId: id });
-    scheduleRefresh();
     return;
   }
 
   if (btn.classList.contains('act-new-win')) {
     const r = await db.send('move_to_new_window', { id });
     setStatus(`Moved to new window (${r?.moved ?? 0} open tab${r?.moved === 1 ? '' : 's'})`);
-    scheduleRefresh();
     return;
   }
 
   if (btn.classList.contains('act-pin')) {
     await db.send('set_tab_pinned', { nodeId: id, pinned: !n.is_pinned });
-    scheduleRefresh();
     return;
   }
 
@@ -147,7 +139,6 @@ async function deleteSubtree(n) {
   if (n.node_type === 'win' && n.is_open && n.chrome_id) {
     try { await chrome.windows.remove(n.chrome_id); } catch {}
   }
-  await load();
 }
 
 // ── Hover: shared action toolbar + lazy date tooltip ─────────────────────────
@@ -215,7 +206,6 @@ ctx.addEventListener('click', async e => {
     openTagPicker(state.selected, ctx._lastX, ctx._lastY);
   } else if (action === 'toggle-saved') {
     await db.upsertNode({ id: state.selected, is_saved: n.is_saved ? 0 : 1 });
-    scheduleRefresh();
   } else if (action === 'delete') {
     await deleteSubtree(n);
   }
@@ -311,7 +301,6 @@ treeEl.addEventListener('drop', async e => {
                  : siblings.length > 0 ? siblings[siblings.length - 1].order_by + 1 : 0;
   await db.moveNode(state.dragSrcId, parentId, orderBy);
   state.dragSrcId = null;
-  load();
 });
 
 // ── Search ────────────────────────────────────────────────────────────────────
@@ -332,21 +321,6 @@ document.getElementById('btn-refresh').addEventListener('click', async () => {
 });
 
 // ── Live updates ──────────────────────────────────────────────────────────────
-
-let liveTimer = null;
-export function scheduleRefresh() {
-  clearTimeout(liveTimer);
-  liveTimer = setTimeout(load, 600);
-}
-
-chrome.tabs.onCreated.addListener(scheduleRefresh);
-chrome.tabs.onRemoved.addListener(scheduleRefresh);
-// Loading-status churn (status, audible, discarded…) changes nothing the tree shows
-chrome.tabs.onUpdated.addListener((_id, ch) => {
-  if (ch.url || ch.title || ch.favIconUrl || ch.pinned !== undefined || ch.groupId !== undefined) scheduleRefresh();
-});
-chrome.windows.onCreated.addListener(scheduleRefresh);
-chrome.windows.onRemoved.addListener(scheduleRefresh);
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   for (const chromeId of [...state.focusState.activeTabChromeIds]) {
@@ -372,7 +346,6 @@ document.getElementById('btn-search-window').addEventListener('click', async () 
   if (!q) return;
   const r = await db.send('open_search_in_window', { q });
   setStatus(`Moved ${r?.moved ?? 0} tabs to new window`);
-  scheduleRefresh();
 });
 
 document.getElementById('btn-save-search').addEventListener('click', async () => {
@@ -380,7 +353,6 @@ document.getElementById('btn-save-search').addEventListener('click', async () =>
   if (!q) return;
   const r = await db.send('save_close_search', { q });
   setStatus(`Saved and closed ${r?.count ?? 0} tabs`);
-  scheduleRefresh();
 });
 
 document.getElementById('btn-close-search').addEventListener('click', async () => {
@@ -388,7 +360,6 @@ document.getElementById('btn-close-search').addEventListener('click', async () =
   if (!q) return;
   const r = await db.send('close_search', { q });
   setStatus(`Closed ${r?.count ?? 0} tabs`);
-  scheduleRefresh();
 });
 
 // ── Config section expand/collapse ────────────────────────────────────────────

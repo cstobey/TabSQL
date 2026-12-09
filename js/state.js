@@ -10,6 +10,7 @@ export const state = {
   dragSubtree:    null,          // { id, rows } prefetched on mousedown for collapsed drag sources
   allTags:        [],
   tagPickerNodeId: null,
+  loading:        false,         // a full load() is in flight; pushes defer to a follow-up load
   searchVisible:  null,          // Set of visible node ids while a search filter is active
   dateFormat:     'MM-DD h:mm A',
   focusState:     { activeTabChromeIds: new Set(), focusedWinChromeId: null },

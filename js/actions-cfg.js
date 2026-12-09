@@ -1,7 +1,6 @@
 import { state } from './state.js';
 import { db } from './db-api.js';
 import { escHtml } from './helpers.js';
-import { load } from './render.js';
 
 export async function loadCfgActions() {
   const [ar, tr] = await Promise.all([db.send('get_action_rules'), db.send('get_tags')]);
@@ -45,7 +44,6 @@ export async function loadCfgActions() {
       status.textContent = 'Running…';
       const r2 = await db.send('run_action_rule', { id: +btn.dataset.id });
       status.textContent = `${r2?.affected ?? 0} affected`;
-      await load();
     });
   });
 
@@ -171,5 +169,4 @@ document.getElementById('cfg-action-run-all').addEventListener('click', async ()
   status.textContent = 'Running…';
   const r = await db.send('run_auto_actions');
   status.textContent = `${r?.total ?? 0} affected`;
-  await load();
 });

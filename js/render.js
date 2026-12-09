@@ -3,22 +3,31 @@ import { db } from './db-api.js';
 import { escHtml, setStatus, nodeIcon, nodeLabel, highlightText, childrenOf, fmtDate, setNodes, mergeNodes } from './helpers.js';
 import { applyFocusHighlights } from './focus.js';
 
+export function setStatsStatus({ nodes = 0, open_tabs: openTabs = 0, open_wins: openWins = 0 } = {}) {
+  setStatus(`${nodes} nodes · ${openTabs} open tab${openTabs !== 1 ? 's' : ''} · ${openWins} window${openWins !== 1 ? 's' : ''}`);
+}
+
 // Focus state is kept live by onActivated/onFocusChanged (synced at boot and on ↺);
 // tags ride along on each row, so a refresh is one round trip.
 export async function load() {
   setStatus('Loading…');
+  state.loading = true;
   try {
     const tree = await db.send('get_tree');
     setNodes(tree?.rows ?? []);
     const q = document.getElementById('search').value.trim();
     await render(state.allNodes, q);
-    if (q) return;  // render already set the result count
-    const { nodes = 0, open_tabs: openTabs = 0, open_wins: openWins = 0 } = tree?.stats ?? {};
-    setStatus(`${nodes} nodes · ${openTabs} open tab${openTabs !== 1 ? 's' : ''} · ${openWins} window${openWins !== 1 ? 's' : ''}`);
+    if (!q) setStatsStatus(tree?.stats);  // a search sets its own result count
   } catch(e) {
     setStatus('Error: ' + e.message);
     console.error(e);
-  }
+  } finally { state.loading = false; }
+}
+
+let refreshTimer = null;
+export function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(load, 600);
 }
 
 export async function loadTags() {
@@ -53,45 +62,57 @@ export function actionsHtml(n) {
   ].join('');
 }
 
+const kidCountOf = (n, searchOpts) => searchOpts
+  ? childrenOf(n.id).filter(k => searchOpts.visibleIds.has(k.id)).length
+  : n.child_count;
+
+// Children render only while expanded; search results always show their kids
+export const showsKids = (n, searchOpts = null) => kidCountOf(n, searchOpts) > 0 && (searchOpts || !n.is_collapsed);
+
+export function rowHtml(n, depth, searchOpts = null) {
+  const kidCount = kidCountOf(n, searchOpts);
+  const isColl   = searchOpts ? false : !!n.is_collapsed;
+  const isTab    = n.node_type === 'tab';
+  const label    = nodeLabel(n);
+  const hl       = s => searchOpts ? highlightText(s, searchOpts.q) : escHtml(s);
+
+  const winType = n.node_type === 'win' && n.relicons && n.relicons !== 'normal'
+    ? `<span class="badge" style="color:var(--accent);opacity:.7">${escHtml(n.relicons)}</span>` : '';
+  const badge   = kidCount > 0 ? `<span class="badge">${kidCount}</span>` : '';
+  const toggle  = `<span class="toggle">${kidCount > 0 ? (isColl ? '▶' : '▼') : ''}</span>`;
+  const icon    = n.favicon_url?.startsWith('http')
+    ? `<img class="favicon" src="${escHtml(n.favicon_url)}" onerror="this.style.display='none'">`
+    : `<span class="icon">${nodeIcon(n)}</span>`;
+  const saved   = n.is_saved && (isTab || n.node_type === 'win') ? `<span class="saved-dot" title="Saved"></span>` : '';
+  const dup     = n.is_dup    ? `<span class="dup-dot" title="Duplicate URL"></span>` : '';
+  const pin     = n.is_pinned ? `<span class="pin-indicator" title="Pinned">📌</span>` : '';
+  const cls     = `node${n.is_open && isTab ? ' open-tab' : ''}${n.id === state.selected ? ' selected' : ''}`;
+
+  return `<div class="${cls}" data-id="${n.id}" data-type="${n.node_type}" data-depth="${depth}" draggable="true" title="${escHtml(n.url || '')}">`
+    + `<span class="upd" data-ts="${escHtml(n.updated_at ?? '')}">${escHtml(fmtDate(n.updated_at))}</span>`
+    + `<span class="indent" style="width:${depth * 16}px"></span>`
+    + toggle + saved + dup + pin + icon
+    + `<span class="label-group"><span class="label${label ? '' : ' muted'}">${hl(label)}</span>${tagChipsHtml(n.tags)}</span>`
+    + winType + badge
+    + `</div>`;
+}
+
+export function nodeNoteHtml(n, depth, searchOpts = null) {
+  if (!n.note_text) return '';
+  const text = searchOpts ? highlightText(n.note_text, searchOpts.q) : escHtml(n.note_text);
+  return noteRowHtml(n.id, depth, `<span class="note-text">${text}</span>`);
+}
+
+// A node's row, note row and (if expanded) its loaded subtree, in document order
+export function nodeHtml(n, depth, searchOpts = null) {
+  return rowHtml(n, depth, searchOpts) + nodeNoteHtml(n, depth, searchOpts)
+    + (showsKids(n, searchOpts) ? buildTree(n.id, depth + 1, searchOpts) : '');
+}
+
 export function buildTree(parentId = null, depth = 0, searchOpts = null) {
-  const allChildren = childrenOf(parentId);
-  const children    = searchOpts
-    ? allChildren.filter(n => searchOpts.visibleIds.has(n.id))
-    : allChildren;
-  if (!children.length) return '';
-
-  return children.map(n => {
-    const kidCount = searchOpts
-      ? childrenOf(n.id).filter(k => searchOpts.visibleIds.has(k.id)).length
-      : n.child_count;
-    const hasKids = kidCount > 0;
-    const isColl  = searchOpts ? false : !!n.is_collapsed;
-    const isTab   = n.node_type === 'tab';
-    const label   = nodeLabel(n);
-    const hl      = s => searchOpts ? highlightText(s, searchOpts.q) : escHtml(s);
-
-    const winType = n.node_type === 'win' && n.relicons && n.relicons !== 'normal'
-      ? `<span class="badge" style="color:var(--accent);opacity:.7">${escHtml(n.relicons)}</span>` : '';
-    const badge   = hasKids ? `<span class="badge">${kidCount}</span>` : '';
-    const toggle  = `<span class="toggle">${hasKids ? (isColl ? '▶' : '▼') : ''}</span>`;
-    const icon    = n.favicon_url?.startsWith('http')
-      ? `<img class="favicon" src="${escHtml(n.favicon_url)}" onerror="this.style.display='none'">`
-      : `<span class="icon">${nodeIcon(n)}</span>`;
-    const saved   = n.is_saved && (isTab || n.node_type === 'win') ? `<span class="saved-dot" title="Saved"></span>` : '';
-    const dup     = n.is_dup    ? `<span class="dup-dot" title="Duplicate URL"></span>` : '';
-    const pin     = n.is_pinned ? `<span class="pin-indicator" title="Pinned">📌</span>` : '';
-    const cls     = `node${n.is_open && isTab ? ' open-tab' : ''}${n.id === state.selected ? ' selected' : ''}`;
-    const noteRow = n.note_text ? noteRowHtml(n.id, depth, `<span class="note-text">${hl(n.note_text)}</span>`) : '';
-    const kidHtml = hasKids && !isColl ? buildTree(n.id, depth + 1, searchOpts) : '';
-
-    return `<div class="${cls}" data-id="${n.id}" data-type="${n.node_type}" data-depth="${depth}" draggable="true" title="${escHtml(n.url || '')}">`
-      + `<span class="upd" data-ts="${escHtml(n.updated_at ?? '')}">${escHtml(fmtDate(n.updated_at))}</span>`
-      + `<span class="indent" style="width:${depth * 16}px"></span>`
-      + toggle + saved + dup + pin + icon
-      + `<span class="label-group"><span class="label${label ? '' : ' muted'}">${hl(label)}</span>${tagChipsHtml(n.tags)}</span>`
-      + winType + badge
-      + `</div>${noteRow}${kidHtml}`;
-  }).join('');
+  const kids = childrenOf(parentId);
+  return (searchOpts ? kids.filter(n => searchOpts.visibleIds.has(n.id)) : kids)
+    .map(n => nodeHtml(n, depth, searchOpts)).join('');
 }
 
 export async function render(nodes, filter = '') {

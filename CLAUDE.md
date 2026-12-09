@@ -16,16 +16,17 @@ Chrome extension (Manifest V3) that manages browser tabs in a persistent tree vi
 | `lib/codemirror.js` | Vendored CodeMirror 6 bundle (committed). Built by `npm install && npm run build:cm` from `scripts/codemirror.entry.js` (a re-export list — add an export there when `js/sql-editor.js` needs a new CM symbol, then rebuild). Upstream CM moved off GitHub to code.haverbeke.berlin; npm packages are still current. |
 | `js/sql-editor.js` | `createSqlEditor(parent, { onRun, placeholderText })` — CodeMirror SQL editor (SQLite dialect, theme via CSS vars, Tab = accept/open completion, Mod-Enter = run). Returns a textarea-like `{ value, focus, setSchema }`. |
 | `js/common.js` | Shared pure logic used by both the service worker and the sidebar: `parseSearchTerms`. No DOM, Chrome API, or SQL dependencies. |
-| `js/bg-db.js` | DB init, schema (`applySchema`), `withDb` (entry-point mutex + transaction), SQL helpers — all async — (`sqlQuery`, `sqlRun` — via an LRU prepared-statement cache — `sqlInsert`, `sqlExec`, `inTransaction` (savepoint), `rowsModified`), `buildSearchWhere`, `renumberOrderBy`, `NEXT_ROOT_ORDER`, `cfgNum`, `winSubtree` (SQL for a win's descendant ids, stopping at nested wins — use instead of `node_tree` for one window), `getRecursiveOpenChildren`, `getWinChromeId`, `bgState`, `MOVE_SENTINEL_TTL_MS`. |
+| `js/bg-db.js` | DB init, schema (`applySchema`), `withDb` (entry-point mutex + transaction), SQL helpers — all async — (`sqlQuery`, `sqlRun` — via an LRU prepared-statement cache — `sqlInsert`, `sqlExec`, `inTransaction` (savepoint), `rowsModified`), `buildSearchWhere`, `renumberOrderBy`, `NEXT_ROOT_ORDER`, `cfgNum`, `winSubtree` (SQL for a win's descendant ids, stopping at nested wins — use instead of `node_tree` for one window), the change feed (`installDirtyTracking`, `takeChanges`, `onDbChanges`, `TREE_STATS_SQL`), `getRecursiveOpenChildren`, `getWinChromeId`, `bgState`, `MOVE_SENTINEL_TTL_MS`. |
 | `js/bg-rules.js` | Rule engine: `executeActionRule` (batch SQL per action via `tmp_rule_match`), `applyAutoRules` (all `is_auto` rules against one node at tab add/refresh; the node id is pushed into the condition query, and the rule list is cached until `invalidateAutoRules` — called on rule save/delete and non-SELECT `bulk_exec`/`exec_raw`), `chromeMoveIntoWin` (chrome-move open tabs into a win node, reopening it around the first tab if closed). |
 | `js/bg-sync.js` | Chrome event handlers (`onTab*`, `onWindow*`, `onTabGroup*`), `resync`, `initialize`, `adoptWindows`/`mergeWindow`/`scheduleAdoption` (restore adoption), `dedupeWindows`, `chromeReparentTab`, `cascadeChildrenToChrome`, `graftTabs` (bind new Chrome tabs to existing nodes, removing raced strays), `queueWindowPositions` (50ms-coalesced position refresh), `updateBadge` (skips unchanged counts), `upsertTabGroup`. |
 | `js/bg-popup.js` | `openOrFocusPopup`, `onBoundsChanged` (saves popup geometry to config), toolbar/command listeners. |
 | `js/state.js` | Exports a single `state` object holding all shared mutable UI state. |
-| `js/db-api.js` | Exports `db` — the sidebar-side message wrapper (`db.send`, `db.query`, etc.). Also opens the `keepalive` port: a 20s ping keeps the service worker warm while the sidebar is open. |
+| `js/db-api.js` | Exports `db` — the sidebar-side message wrapper (`db.send`, `db.query`, etc.) — and `onPush(onChange, onReconnect)`, which opens the `sidebar` port: it receives change pushes, a 20s ping keeps the service worker warm, and it reconnects (then reloads) after the worker restarts. |
 | `js/helpers.js` | Pure helpers: `escHtml`, `nodeIcon`, `nodeLabel`, `fmtDate`, `subtreeMarkdown`, `highlightText`, `setNodes`/`mergeNodes` (node cache + `childIndex`), `childrenOf`, `allDescendantIds` (loaded only), `setStatus`. |
 | `js/focus.js` | `syncFocusState`, `applyFocusHighlights`. |
-| `js/render.js` | `buildTree`, `render`, `load`, `loadTags`. |
-| `js/events.js` | All DOM event listeners: tree clicks, action buttons, context menu, drag/drop, search, toolbar, live Chrome events, config section expand/collapse. |
+| `js/render.js` | `buildTree` (from `nodeHtml`/`rowHtml`), `render`, `load` (sets `state.loading`), `scheduleRefresh`, `setStatsStatus`, `loadTags`. |
+| `js/patch.js` | `applyChanges(msg)` — applies change pushes to the rendered tree in place (see Incremental DOM). |
+| `js/events.js` | All DOM event listeners: tree clicks, action buttons, context menu, drag/drop, search, toolbar, focus events, config section expand/collapse. |
 | `js/sql-panel.js` | SQL panel: `sqlEditor` instance, `loadSqlSchema` (feeds completion from `get_schema`; reloaded after non-SELECT statements), `loadQuickQueries`, `runSQL`, ⧩ Filter, save/delete/restore query buttons, resize handle, schema popup. |
 | `js/config.js` | `loadTheme`, `buildColorGrid`, color reset, `loadDateFormat`/date-format input, import/export (TabOutliner + SQL). |
 | `js/tags.js` | Tag picker overlay, `loadCfgTags`, config tags panel, `btn-tag-search` handler. |
@@ -221,6 +222,7 @@ All messages: `{ to: 'background', cmd, payload }` → response `{ ok, data }` o
 | `import_nodes` | `{ nodes[] }` | `{ count }` — bulk insert in one savepoint; each node's `parent` is an index into `nodes` (parents first, null = root) |
 | `exec_raw` | `{ sql }` | multi-statement `db.exec` in one transaction (SQL import) |
 | `delete_node` | `{ id }` | `{ closeTabs }` — cascade-deletes all descendants + node_tag/win_auto_tag cleanup (recursive CTE); returns open tab chrome ids in the subtree for the sidebar to close |
+| `get_rows` | `{ ids[] }` | `{ rows }` — get_tree-shaped rows for those ids (patch fetch) |
 | `get_tree` | `{ rootId?, all? }` | `{ rows, stats? }` — sidebar rows (the columns the sidebar renders + `child_count`, `is_dup`, `tags` JSON array): children of `rootId` (null = root level), descending only into expanded nodes unless `all`; `stats` (`nodes`, `open_tabs`, `open_wins`) when no `rootId` |
 | `move_node` | `{ id, parent_id, order_by }` | TabSQL-side move: chrome-moves the tab and cascades open descendants |
 | `search` | `{ q }` | `{ matchedCount, visibleIds, rows }` — supports field-prefix syntax; `rows` (get_tree shape) cover matches + ancestors so collapsed hits can render |
@@ -277,7 +279,7 @@ const db = {
 `focusState` tracks `activeTabChromeIds` (one per open window) and `focusedWinChromeId`. `syncFocusState()` polls `chrome.windows.getAll` at boot and on manual refresh only (not every `load()`). `chrome.tabs.onActivated` and `chrome.windows.onFocusChanged` update state surgically. `applyFocusHighlights()` adds/removes `.focus-active` class. Configurable via `--focus-bg` CSS variable.
 
 ### Lazy-loaded tree
-The sidebar caches only visible rows: `load()` calls `get_tree` (expanded subtrees only), `render` merges `search` rows, and expanding a node (`toggleCollapsed` → `is_collapsed=0` + `get_tree {rootId}`) merges its subtree. `state.allNodes`/`nodeMap`/`childIndex` are that cache — never assume a node's descendants are loaded. Toggles/badges use `child_count`; deletes close tabs from `delete_node`'s `closeTabs`; drag-out markdown of a collapsed node uses a subtree prefetched on `mousedown` (`state.dragSubtree`); drop onto a collapsed parent appends at `child_count`.
+The sidebar caches only visible rows: `load()` calls `get_tree` (expanded subtrees only), `render` merges `search` rows, and expanding a node (`toggleCollapsed` → `is_collapsed=0`; patch.js then fetches `get_tree {rootId}`) merges its subtree. `state.allNodes`/`nodeMap`/`childIndex` are that cache — never assume a node's descendants are loaded. Toggles/badges use `child_count`; deletes close tabs from `delete_node`'s `closeTabs`; drag-out markdown of a collapsed node uses a subtree prefetched on `mousedown` (`state.dragSubtree`); drop onto a collapsed parent appends at `child_count`.
 
 ### Duplicate URL indicator
 `is_dup` comes from SQL per row (indexed `EXISTS` on another node with the same url). Duplicate nodes show a colored circle (`.dup-dot`) prepended before the icon, colored `--dup-url`.
@@ -300,8 +302,11 @@ Only nodes with `note_text` emit a sibling `.note-row[data-note-for=id]` div (`n
 ### Inline edit saves without full re-render
 The `act-edit` handler surgically updates the note row DOM and `nodeMap[id].note_text` in place. `load()` is not called — avoids collapsing the tree.
 
+### Incremental DOM (change push)
+The sidebar never reloads after its own mutations or on Chrome events. TEMP triggers (`installDirtyTracking` in bg-db.js) record into `dirty(id, removed)` every node whose rendered columns (`RENDERED_COLS`) change, plus old/new parents (child_count) and same-url rows whose `is_dup` flips; node_tag changes dirty the node; tag edits set `dirty_tags`. `withDb` drains them via `takeChanges()` right before COMMIT and, after commit, `onDbChanges` posts `{ changed, removed, stats }` to every `sidebar` port — or `{ reload }` when tags changed, >500 ids, or the commit failed. `applyChanges` (patch.js) serializes and merges pushes, fetches changed rows (`get_rows`), loads subtrees that just became expanded, then per affected rendered parent: removes rows, inserts new ones before the next kept sibling, replaces rows whose rendered signature changed (keeping an open note editor), and re-renders a whole child block when surviving siblings reorder. Search mode, `reload`, or an in-flight `load()` fall back to `scheduleRefresh`. So `toggleCollapsed` is just an `is_collapsed` update. Anything that changes rendered output must come from a `node` column in `RENDERED_COLS` or be covered by a trigger — otherwise the sidebar goes stale.
+
 ### scheduleRefresh
-Debounced `load()` call (600ms) triggered by Chrome tab/window events and after mutations.
+Debounced `load()` (600ms, render.js) — the fallback path for patch.js and manual refresh.
 
 ## CSS conventions (index.html)
 

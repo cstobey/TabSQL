@@ -18,9 +18,16 @@ export const db = {
   resync(dedupe = false)            { return this.send('resync', { dedupe }); },
 };
 
-// Pings keep the service worker alive while the sidebar is open (see background.js).
-(function keepAlive() {
-  const port  = chrome.runtime.connect({ name: 'keepalive' });
+// Sidebar port: pings keep the service worker alive while the sidebar is open, and
+// the background pushes committed changes back over it. A reconnect (service worker
+// restarted) may have missed pushes, so it triggers a full reload.
+const pushHandlers = { change: null, reconnect: null };
+export function onPush(change, reconnect) { Object.assign(pushHandlers, { change, reconnect }); }
+
+(function connect(isReconnect) {
+  const port  = chrome.runtime.connect({ name: 'sidebar' });
   const timer = setInterval(() => port.postMessage(0), 20000);
-  port.onDisconnect.addListener(() => { clearInterval(timer); setTimeout(keepAlive, 1000); });
-})();
+  port.onMessage.addListener(msg => pushHandlers.change?.(msg));
+  port.onDisconnect.addListener(() => { clearInterval(timer); setTimeout(() => connect(true), 1000); });
+  if (isReconnect) pushHandlers.reconnect?.();
+})(false);

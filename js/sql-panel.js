@@ -1,6 +1,5 @@
 import { db } from './db-api.js';
 import { escHtml, setStatus } from './helpers.js';
-import { load } from './render.js';
 import { createSqlEditor } from './sql-editor.js';
 
 export const sqlQuickEl = document.getElementById('sql-quick');
@@ -62,7 +61,7 @@ export async function runSQL(sql) {
     sqlLastRows = rows;
     renderSqlTable(rows);
     statusEl.textContent = `${rows.length} row${rows.length !== 1 ? 's' : ''} · ${elapsed}ms`;
-    if (!/^\s*SELECT/i.test(sql)) { load(); loadSqlSchema().catch(console.error); }
+    if (!/^\s*SELECT/i.test(sql)) loadSqlSchema().catch(console.error);
   } catch(e) {
     resultsEl.innerHTML = `<div style="color:var(--red);padding:8px;font-size:12px">Error: ${escHtml(e.message)}</div>`;
     statusEl.textContent = 'Error';

@@ -1,7 +1,7 @@
 import { state } from './state.js';
 import { db } from './db-api.js';
 import { escHtml, formatDate } from './helpers.js';
-import { load, render } from './render.js';
+import { render } from './render.js';
 
 export const COLOR_VARS = [
   { prop: '--bg',        label: 'Background',       def: '#1e1e2e' },
@@ -136,7 +136,6 @@ document.getElementById('cfg-file-input').addEventListener('change', async e => 
   try {
     if (fmt === 'taboutliner') await importTabOutliner(text);
     else                       await importSQL(text);
-    await load();
     cfgStatus('Import complete.');
   } catch (err) {
     cfgStatus('Error: ' + err.message);

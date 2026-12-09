@@ -2,7 +2,7 @@ import {
   ensureDb, withDb, sqlQuery, sqlRun, sqlInsert, sqlExec, inTransaction,
   extractDomain, buildSearchWhere, DEFAULT_QUICK_QUERIES, bgState,
   getWinChromeId, getRecursiveOpenChildren, renumberOrderBy, rowsModified, NEXT_ROOT_ORDER,
-  winSubtree,
+  winSubtree, TREE_STATS_SQL, onDbChanges,
 } from './js/bg-db.js';
 import { executeActionRule, chromeMoveIntoWin, invalidateAutoRules } from './js/bg-rules.js';
 import { initialize, resync, dedupeWindows, cascadeChildrenToChrome, graftTabs, updateBadge } from './js/bg-sync.js';
@@ -99,13 +99,17 @@ async function handleMessage(cmd, payload) {
         [root, payload?.all ? 1 : 0]
       );
       if (root != null) return { ok: true, rows };
-      const stats = (await sqlQuery(
-        `SELECT COUNT(*) AS nodes,
-                COALESCE(SUM(node_type='tab' AND is_open=1), 0) AS open_tabs,
-                COALESCE(SUM(node_type='win' AND is_open=1), 0) AS open_wins
-         FROM node`))[0];
-      return { ok: true, rows, stats };
+      return { ok: true, rows, stats: (await sqlQuery(TREE_STATS_SQL))[0] };
     }
+
+    // Fresh sidebar rows for ids from a change push; deleted ids are simply absent
+    case 'get_rows':
+      return {
+        ok: true,
+        rows: await sqlQuery(
+          `SELECT ${TREE_COLS} FROM node n WHERE n.id IN (SELECT value FROM json_each(?))`,
+          [JSON.stringify((payload.ids ?? []).map(Number))]),
+      };
 
     // TabSQL-initiated move: the whole subtree follows in Chrome (cascade). The node
     // slots in just before the sibling holding the requested order_by; renumber packs
@@ -588,10 +592,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // Boot
 // ---------------------------------------------------------------------------
 
-// The sidebar pings over this port; each message resets the idle timer, so an open
-// sidebar never pays a service-worker cold start (WASM load + DB read from IndexedDB).
+// Sidebar port: its pings reset the idle timer, so an open sidebar never pays a
+// service-worker cold start (WASM load + DB read from IndexedDB); committed changes
+// are pushed back over it for incremental rendering.
+const sidebarPorts = new Set();
 chrome.runtime.onConnect.addListener(port => {
-  if (port.name === 'keepalive') port.onMessage.addListener(() => {});
+  if (port.name !== 'sidebar') return;
+  sidebarPorts.add(port);
+  port.onMessage.addListener(() => {});
+  port.onDisconnect.addListener(() => sidebarPorts.delete(port));
+});
+onDbChanges(changes => {
+  for (const p of sidebarPorts) { try { p.postMessage(changes); } catch {} }
 });
 
 withDb(initialize).catch(e => console.error('TabSQL boot error:', e));

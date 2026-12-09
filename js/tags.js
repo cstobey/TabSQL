@@ -1,7 +1,7 @@
 import { state } from './state.js';
 import { db } from './db-api.js';
 import { escHtml, setStatus } from './helpers.js';
-import { load, loadTags, tagChipsHtml } from './render.js';
+import { loadTags, tagChipsHtml } from './render.js';
 
 const tagPickerEl     = document.getElementById('tag-picker');
 const tagPickerListEl = document.getElementById('tag-picker-list');
@@ -128,7 +128,6 @@ document.getElementById('btn-tag-search').addEventListener('click', async e => {
       picker.classList.add('hidden');
       const tagId = +row.dataset.tagId;
       const r2 = await db.send('tag_search_results', { q, tagId });
-      await load();
       setStatus(`Tagged ${r2?.count ?? 0} nodes`);
     });
   });
@@ -156,7 +155,6 @@ export async function loadCfgTags() {
     btn.addEventListener('click', async () => {
       await db.send('delete_tag', { id: +btn.dataset.id });
       await loadCfgTags();
-      await load();
     });
   });
 }

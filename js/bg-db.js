@@ -46,6 +46,82 @@ async function _initDb() {
     if (fresh) await importLegacy(module);
     await applySchema();
   } finally { await sqlExec('COMMIT'); }
+  await installDirtyTracking();
+}
+
+// ── Change feed for the sidebar ──────────────────────────────────────────────
+// Connection-local TEMP triggers record which node rows the sidebar must re-read:
+// rows whose rendered columns changed, parents whose child_count changed, and rows
+// whose is_dup flipped (a url's count crossing 1↔2). Tag renames/recolors set a flag
+// instead (every chip of that tag changes). withDb drains this before COMMIT.
+const RENDERED_COLS = ['parent_id', 'order_by', 'node_type', 'is_collapsed', 'is_open', 'is_saved',
+  'is_pinned', 'chrome_id', 'title', 'url', 'favicon_url', 'note_text', 'relicons', 'updated_at'];
+const MAX_PUSH_IDS = 500;
+
+async function installDirtyTracking() {
+  await sqlExec(`
+    CREATE TEMP TABLE IF NOT EXISTS dirty (id INTEGER PRIMARY KEY, removed INTEGER NOT NULL);
+    CREATE TEMP TABLE IF NOT EXISTS dirty_tags (k INTEGER PRIMARY KEY);
+
+    CREATE TEMP TRIGGER IF NOT EXISTS dirty_node_ins AFTER INSERT ON main.node BEGIN
+      INSERT OR REPLACE INTO dirty VALUES (NEW.id, 0);
+      INSERT OR IGNORE INTO dirty SELECT NEW.parent_id, 0 WHERE NEW.parent_id IS NOT NULL;
+      INSERT OR IGNORE INTO dirty SELECT id, 0 FROM main.node
+        WHERE url = NEW.url AND (SELECT COUNT(*) FROM main.node WHERE url = NEW.url) = 2;
+    END;
+
+    CREATE TEMP TRIGGER IF NOT EXISTS dirty_node_del AFTER DELETE ON main.node BEGIN
+      INSERT OR REPLACE INTO dirty VALUES (OLD.id, 1);
+      INSERT OR IGNORE INTO dirty SELECT OLD.parent_id, 0 WHERE OLD.parent_id IS NOT NULL;
+      INSERT OR IGNORE INTO dirty SELECT id, 0 FROM main.node
+        WHERE url = OLD.url AND (SELECT COUNT(*) FROM main.node WHERE url = OLD.url) = 1;
+    END;
+
+    CREATE TEMP TRIGGER IF NOT EXISTS dirty_node_upd AFTER UPDATE ON main.node
+    WHEN ${RENDERED_COLS.map(c => `NEW.${c} IS NOT OLD.${c}`).join(' OR ')}
+    BEGIN
+      INSERT OR IGNORE INTO dirty VALUES (NEW.id, 0);
+      INSERT OR IGNORE INTO dirty SELECT p, 0 FROM (SELECT OLD.parent_id p UNION SELECT NEW.parent_id)
+        WHERE p IS NOT NULL AND OLD.parent_id IS NOT NEW.parent_id;
+      INSERT OR IGNORE INTO dirty SELECT id, 0 FROM main.node
+        WHERE OLD.url IS NOT NEW.url AND url = OLD.url AND (SELECT COUNT(*) FROM main.node WHERE url = OLD.url) = 1;
+      INSERT OR IGNORE INTO dirty SELECT id, 0 FROM main.node
+        WHERE OLD.url IS NOT NEW.url AND url = NEW.url AND (SELECT COUNT(*) FROM main.node WHERE url = NEW.url) = 2;
+    END;
+
+    CREATE TEMP TRIGGER IF NOT EXISTS dirty_node_tag_ins AFTER INSERT ON main.node_tag BEGIN
+      INSERT OR IGNORE INTO dirty VALUES (NEW.node_id, 0);
+    END;
+    CREATE TEMP TRIGGER IF NOT EXISTS dirty_node_tag_del AFTER DELETE ON main.node_tag BEGIN
+      INSERT OR IGNORE INTO dirty VALUES (OLD.node_id, 0);
+    END;
+    CREATE TEMP TRIGGER IF NOT EXISTS dirty_tag_upd AFTER UPDATE ON main.tag BEGIN
+      INSERT OR IGNORE INTO dirty_tags VALUES (1);
+    END;
+  `);
+}
+
+export const TREE_STATS_SQL = `
+  SELECT COUNT(*) AS nodes,
+         COALESCE(SUM(node_type='tab' AND is_open=1), 0) AS open_tabs,
+         COALESCE(SUM(node_type='win' AND is_open=1), 0) AS open_wins
+  FROM node`;
+
+let changeListener = null;
+export function onDbChanges(fn) { changeListener = fn; }
+
+async function takeChanges() {
+  const rows = await sqlQuery(`SELECT id, removed FROM dirty`);
+  const tags = (await sqlQuery(`SELECT 1 FROM dirty_tags`)).length > 0;
+  if (!rows.length && !tags) return null;
+  await sqlExec(`DELETE FROM dirty; DELETE FROM dirty_tags;`);
+  const stats = (await sqlQuery(TREE_STATS_SQL))[0];
+  if (tags || rows.length > MAX_PUSH_IDS) return { reload: true, stats };
+  return {
+    changed: rows.filter(r => !r.removed).map(r => r.id),
+    removed: rows.filter(r => r.removed).map(r => r.id),
+    stats,
+  };
 }
 
 // db is assigned mid-init, so readiness is the promise, not the handle
@@ -108,14 +184,18 @@ export function withDb(fn) {
   const run = dbQueue.then(async () => {
     await ensureDb();
     await sqlExec('BEGIN');
+    let changes = null;
     try { return await fn(); }
     finally {
+      changes = await takeChanges().catch(e => { console.error('takeChanges:', e); return { reload: true }; });
       if (!sqlite3.get_autocommit(db)) {
         await sqlExec('COMMIT').catch(async e => {
           console.error('commit:', e);
           await sqlExec('ROLLBACK').catch(() => {});
+          changes = { reload: true };
         });
       }
+      if (changes) changeListener?.(changes);
     }
   });
   dbQueue = run.catch(() => {});
@@ -398,10 +478,10 @@ export async function renumberOrderBy(parentIds = null) {
   await sqlExec(`
     DROP TABLE IF EXISTS tmp_ord;
     CREATE TEMP TABLE tmp_ord AS
-      SELECT id, ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY order_by, id) - 1 rk
+      SELECT id, order_by ob, ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY order_by, id) - 1 rk
       FROM node ${filter};
     UPDATE node SET order_by = (SELECT rk FROM tmp_ord WHERE tmp_ord.id = node.id)
-      WHERE id IN (SELECT id FROM tmp_ord);
+      WHERE id IN (SELECT id FROM tmp_ord WHERE ob IS NOT rk);
     DROP TABLE tmp_ord;
   `);
 }
