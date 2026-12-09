@@ -1,4 +1,4 @@
-import { ensureDb, persistDb, sqlQuery, sqlRun } from './bg-db.js';
+import { withDb, sqlQuery, sqlRun } from './bg-db.js';
 
 async function openOrFocusPopup() {
   const { popupWinId } = await chrome.storage.session.get('popupWinId');
@@ -8,9 +8,8 @@ async function openOrFocusPopup() {
       return;
     } catch {}
   }
-  await ensureDb();
   const cfg = {};
-  for (const r of sqlQuery("SELECT key, value FROM config WHERE key IN ('popup_width','popup_height','popup_left','popup_top')")) {
+  for (const r of await withDb(() => sqlQuery("SELECT key, value FROM config WHERE key IN ('popup_width','popup_height','popup_left','popup_top')"))) {
     cfg[r.key] = +r.value;
   }
   const win = await chrome.windows.create({
@@ -27,11 +26,11 @@ async function openOrFocusPopup() {
 chrome.windows.onBoundsChanged.addListener(async win => {
   const { popupWinId } = await chrome.storage.session.get('popupWinId');
   if (win.id !== popupWinId) return;
-  await ensureDb();
-  for (const [k, v] of [['popup_width', win.width], ['popup_height', win.height], ['popup_left', win.left], ['popup_top', win.top]]) {
-    sqlRun('INSERT OR REPLACE INTO config (key, value) VALUES (?,?)', [k, String(v)]);
-  }
-  await persistDb();
+  await withDb(async () => {
+    for (const [k, v] of [['popup_width', win.width], ['popup_height', win.height], ['popup_left', win.left], ['popup_top', win.top]]) {
+      await sqlRun('INSERT OR REPLACE INTO config (key, value) VALUES (?,?)', [k, String(v)]);
+    }
+  });
 });
 
 chrome.action.onClicked.addListener(() => {

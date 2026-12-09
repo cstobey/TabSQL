@@ -1,6 +1,6 @@
 # TabSQL
 
-A Chrome extension that manages browser tabs in a persistent tree view, backed by an in-browser SQLite database (sql.js / WASM). No server, no native host — everything runs inside the extension.
+A Chrome extension that manages browser tabs in a persistent tree view, backed by an in-browser SQLite database (wa-sqlite / WASM, persisted to IndexedDB). No server, no native host — everything runs inside the extension.
 
 ## Features
 
@@ -31,8 +31,7 @@ TabSQL/
   background.js        Service worker entry point (ES module) — imports js/bg-*.js, handles messages
   index.html           Sidebar UI shell and all CSS
   tree.js              Sidebar UI entry point (ES module) — imports js/*.js and boots
-  sql-wasm.js          sql.js library (exports initSqlJs)
-  sql-wasm.wasm        SQLite compiled to WASM
+  lib/wa-sqlite/       Vendored wa-sqlite v1.2.0 (Asyncify build + IDBMirrorVFS)
   js/
     common.js          Shared pure logic (no DOM/Chrome/SQL): parseSearchTerms
     bg-db.js           DB init, schema, persistence, SQL helpers, node upsert, buildSearchWhere
@@ -64,7 +63,7 @@ The sidebar opens as a popup window. Use `Ctrl+Shift+E` to open it from the keyb
 
 ### 2. That's it
 
-No server to start, no install script. The database is created automatically in `chrome.storage.local` on first run and persists across browser restarts.
+No server to start, no install script. The database is created automatically in IndexedDB on first run and persists across browser restarts.
 
 ## Usage
 

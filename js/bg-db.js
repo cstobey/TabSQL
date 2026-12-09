@@ -1,5 +1,8 @@
 import { parseSearchTerms } from './common.js';
-import { initSqlJs } from '../sql-wasm.js';
+import SQLiteESMFactory from '../lib/wa-sqlite/dist/wa-sqlite-async.mjs';
+import * as SQLite from '../lib/wa-sqlite/src/sqlite-api.js';
+import { IDBMirrorVFS } from '../lib/wa-sqlite/src/examples/IDBMirrorVFS.js';
+import { MemoryVFS } from '../lib/wa-sqlite/src/examples/MemoryVFS.js';
 
 export const DEFAULT_QUICK_QUERIES = [
   { label: 'Node counts',    sql: `SELECT node_type, COUNT(*) c FROM node GROUP BY node_type ORDER BY c DESC` },
@@ -15,166 +18,179 @@ export const DEFAULT_QUICK_QUERIES = [
 
 // Shared mutable state accessed by both bg-db.js internals and bg-sync.js / background.js
 export const bgState = {
-  pendingAdopts:  [],        // [{ nodeId, url, ts }] — next onTabCreated with that url binds to nodeId (5s TTL)
-  pendingWinAdopt: null,     // { nodeId, ts } — next onWindowCreated adopts this node
-  adoptedTabIds:  new Set(),
-  movingTabIds:   new Map(), // chromeTabId → timestamp; 5s TTL prevents cascade re-entry
+  adoptedTabIds:  new Set(),  // tabs a handler already bound to existing nodes; onTabCreated skips them
+  movingTabIds:   new Map(),  // chromeTabId → timestamp of our own chrome.tabs.move (MOVE_SENTINEL_TTL_MS)
 };
 
-const ADOPT_TTL_MS = 5000;
+// Echo events queue behind the (possibly long) handler that moved the tabs, so the
+// sentinel must outlive the whole handler, not just the move call.
+export const MOVE_SENTINEL_TTL_MS = 30000;
 
-export function takePendingAdopt(url) {
-  const now = Date.now();
-  bgState.pendingAdopts = bgState.pendingAdopts.filter(p => now - p.ts < ADOPT_TTL_MS);
-  const i = url ? bgState.pendingAdopts.findIndex(p => p.url === url) : -1;
-  return i < 0 ? null : bgState.pendingAdopts.splice(i, 1)[0];
-}
-
-export function dropPendingAdopts(nodeIds) {
-  const ids = new Set(nodeIds);
-  bgState.pendingAdopts = bgState.pendingAdopts.filter(p => !ids.has(p.nodeId));
-}
-
-let SQL     = null;
+let sqlite3 = null;
 let db      = null;
 let dbReady = null;
 
-// ── Persistence: whole-file image in IndexedDB ───────────────────────────────
-
-const IDB_STORE = 'db';
-const IDB_KEY   = 'main';
-const LEGACY_KEY = 'tabsql_db_v1';
-const PERSIST_DELAY_MS = 1000;
-
-let idb = null;
-function openIdb() {
-  return idb ??= new Promise((res, rej) => {
-    const req = indexedDB.open('tabsql', 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(IDB_STORE);
-    req.onsuccess = () => res(req.result);
-    req.onerror   = () => rej(req.error);
-  });
-}
-
-async function idbTx(mode, fn) {
-  const conn = await openIdb();
-  return new Promise((res, rej) => {
-    const tx  = conn.transaction(IDB_STORE, mode);
-    const req = fn(tx.objectStore(IDB_STORE));
-    tx.oncomplete = () => res(req.result);
-    tx.onerror = tx.onabort = () => rej(tx.error);
-  });
-}
+// ── Storage: wa-sqlite over IDBMirrorVFS ─────────────────────────────────────
+// The whole DB lives in memory; each committed transaction writes only its changed
+// pages to IndexedDB (`tabsql-mirror`). synchronous=normal doesn't wait for that write.
 
 async function _initDb() {
-  SQL = await initSqlJs({ locateFile: () => chrome.runtime.getURL('sql-wasm.wasm') });
-  let bytes = await idbTx('readonly', s => s.get(IDB_KEY));
-  const legacy = !bytes && (await chrome.storage.local.get(LEGACY_KEY))[LEGACY_KEY];
-  if (legacy) bytes = new Uint8Array(legacy);
-  db = new SQL.Database(bytes);
-  applySchema();
-  if (legacy) {
-    const bytes = exportDb();
-    await idbTx('readwrite', s => s.put(bytes, IDB_KEY));
-    await chrome.storage.local.remove(LEGACY_KEY);
-  }
+  const module = await SQLiteESMFactory();
+  sqlite3 = SQLite.Factory(module);
+  sqlite3.vfs_register(await IDBMirrorVFS.create('tabsql-mirror', module), true);
+  db = await sqlite3.open_v2('tabsql.db');
+  await sqlExec(`PRAGMA locking_mode=exclusive; PRAGMA synchronous=normal; PRAGMA temp_store=memory;`);
+  const fresh = !(await sqlQuery(`SELECT 1 FROM sqlite_master WHERE name='node'`)).length;
+  await sqlExec('BEGIN');
+  try {
+    if (fresh) await importLegacy(module);
+    await applySchema();
+  } finally { await sqlExec('COMMIT'); }
 }
 
-export async function ensureDb() {
-  if (db) return;
-  if (!dbReady) dbReady = _initDb();
-  await dbReady;
+// db is assigned mid-init, so readiness is the promise, not the handle
+export function ensureDb() {
+  return dbReady ??= _initDb();
 }
 
-// sql.js export() closes and reopens the DB, dropping TEMP tables; handlers keep
-// some (tmp_node in resync) alive across awaits, so a save never runs mid-handler.
-let busy = 0, dirty = false, flushPending = false;
-export async function whileBusy(fn) {
-  busy++;
-  try { return await fn(); }
-  finally { if (!--busy && flushPending) flushDb(); }
-}
-
-// Debounced: event bursts share one save. Well under Chrome's 30s idle-kill window.
-let persistTimer = null;
-export function persistDb() {
-  dirty = true;
-  clearTimeout(persistTimer);
-  persistTimer = setTimeout(flushDb, PERSIST_DELAY_MS);
-}
-
-// Saves now, or as soon as the last in-flight handler finishes.
-export function flushDb() {
-  clearTimeout(persistTimer);
-  persistTimer = null;
-  if (busy) { flushPending = true; return; }
-  flushPending = false;
-  if (!dirty || !db) return;
-  dirty = false;
-  // Export now, synchronously: inside idbTx it would run after an await, when a new
-  // handler may already be holding TEMP tables.
-  const bytes = exportDb();
-  idbTx('readwrite', s => s.put(bytes, IDB_KEY)).catch(e => {
-    dirty = true;
-    console.error('persistDb:', e);
+// One-time import of the sql.js-era whole-file image (IndexedDB `tabsql`, store `db`,
+// key `main`), read through an in-memory VFS on a second connection. Copies table
+// definitions and rows; applySchema then adds views, indexes and triggers. The old
+// IndexedDB database is left in place as a backup.
+async function importLegacy(module) {
+  if (!(await indexedDB.databases()).some(d => d.name === 'tabsql')) return;
+  const bytes = await new Promise((res, rej) => {
+    const req = indexedDB.open('tabsql');
+    req.onerror = () => rej(req.error);
+    req.onsuccess = () => {
+      const conn = req.result;
+      if (!conn.objectStoreNames.contains('db')) { conn.close(); return res(null); }
+      const get = conn.transaction('db').objectStore('db').get('main');
+      get.onsuccess = () => { conn.close(); res(get.result ?? null); };
+      get.onerror   = () => { conn.close(); rej(get.error); };
+    };
   });
+  if (!bytes?.byteLength) return;
+
+  const mem = await MemoryVFS.create('legacy-mem', module);
+  sqlite3.vfs_register(mem, false);
+  mem.mapNameToFile.set('/legacy.db', {
+    pathname: '/legacy.db', flags: 0, size: bytes.byteLength,
+    data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+  });
+  const old = await sqlite3.open_v2('legacy.db', SQLite.SQLITE_OPEN_READONLY, 'legacy-mem');
+  const readOld = async sql => {
+    const rows = [];
+    await sqlite3.exec(old, sql, (row, cols) => rows.push(Object.fromEntries(cols.map((c, i) => [c, row[i]]))));
+    return rows;
+  };
+  try {
+    const tables = await readOld(`SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`);
+    for (const t of tables) {
+      await sqlExec(t.sql);
+      for (const row of await readOld(`SELECT * FROM "${t.name}"`)) {
+        const cols = Object.keys(row);
+        await sqlRun(
+          `INSERT INTO "${t.name}" (${cols.map(c => `"${c}"`).join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
+          Object.values(row));
+      }
+    }
+    console.log(`TabSQL: imported ${tables.length} tables from the sql.js database`);
+  } finally { await sqlite3.close(old); }
 }
 
-// LRU of prepared statements, emptied by exportDb.
+// Every entry point (message handler, Chrome listener, timer) runs here: one at a time,
+// inside one transaction, so a handler's statements and TEMP tables never interleave
+// with another's across awaits, and its writes reach IndexedDB as one commit. Partial
+// work still commits when the handler throws, as it always has.
+let dbQueue = Promise.resolve();
+export function withDb(fn) {
+  const run = dbQueue.then(async () => {
+    await ensureDb();
+    await sqlExec('BEGIN');
+    try { return await fn(); }
+    finally {
+      if (!sqlite3.get_autocommit(db)) {
+        await sqlExec('COMMIT').catch(async e => {
+          console.error('commit:', e);
+          await sqlExec('ROLLBACK').catch(() => {});
+        });
+      }
+    }
+  });
+  dbQueue = run.catch(() => {});
+  return run;
+}
+
+// LRU of prepared statements
 const STMT_CACHE_MAX = 64;
 const stmtCache = new Map();
 
-function prepared(sql) {
+async function prepared(sql) {
   let stmt = stmtCache.get(sql);
   if (stmt) {
     stmtCache.delete(sql);
   } else {
-    stmt = db.prepare(sql);
+    // unscoped: the statement outlives the iterator; only the first statement is used
+    for await (const s of sqlite3.statements(db, sql, { unscoped: true })) { stmt = s; break; }
+    if (!stmt) return null;
     if (stmtCache.size >= STMT_CACHE_MAX) {
       const [oldSql, old] = stmtCache.entries().next().value;
       stmtCache.delete(oldSql);
-      old.free();
+      await sqlite3.finalize(old);
     }
   }
   stmtCache.set(sql, stmt);
   return stmt;
 }
 
-// sql.js export() frees every prepared statement, so the cache must forget them first
-function exportDb() {
-  for (const s of stmtCache.values()) s.free();
-  stmtCache.clear();
-  return db.export();
+// bind_collection skips undefined values, keeping the previous binding: clear after use
+async function runStmt(sql, params, onRow) {
+  const stmt = await prepared(sql);
+  if (!stmt) return;
+  try {
+    sqlite3.bind_collection(stmt, params);
+    const cols = onRow && sqlite3.column_names(stmt);
+    for (;;) {
+      let rc = sqlite3.step_asap(stmt);
+      if (typeof rc !== 'number') rc = await rc;
+      if (rc !== SQLite.SQLITE_ROW) break;
+      if (onRow) {
+        const row = sqlite3.row(stmt), o = {};
+        for (let i = 0; i < cols.length; i++) o[cols[i]] = row[i];
+        onRow(o);
+      }
+    }
+  } finally {
+    await sqlite3.reset(stmt).catch(() => {});
+    sqlite3.clear_bindings(stmt);
+  }
 }
 
-export function sqlQuery(sql, params = []) {
-  const stmt = prepared(sql);
-  try {
-    stmt.bind(params);
-    const rows = [];
-    while (stmt.step()) rows.push(stmt.getAsObject());
-    return rows;
-  } finally { stmt.reset(); }
+export async function sqlQuery(sql, params = []) {
+  const rows = [];
+  await runStmt(sql, params, r => rows.push(r));
+  return rows;
 }
 
 export function sqlRun(sql, params = []) {
-  const stmt = prepared(sql);
-  try { stmt.run(params); } finally { stmt.reset(); }
+  return runStmt(sql, params, null);
 }
 
-export function sqlInsert(sql, params = []) {
-  sqlRun(sql, params);
-  return db.exec('SELECT last_insert_rowid()')[0].values[0][0];
+export async function sqlInsert(sql, params = []) {
+  await sqlRun(sql, params);
+  return (await sqlQuery('SELECT last_insert_rowid() AS id'))[0].id;
 }
 
-export function sqlExec(sql) {
-  db.exec(sql);
+export async function sqlExec(sql) {
+  await sqlite3.exec(db, sql);
 }
 
-export function inTransaction(fn) {
-  db.exec('BEGIN');
-  try { fn(); db.exec('COMMIT'); }
-  catch (e) { db.exec('ROLLBACK'); throw e; }
+// Nested inside withDb's transaction, so a savepoint rather than BEGIN
+export async function inTransaction(fn) {
+  await sqlExec('SAVEPOINT tx');
+  try { await fn(); await sqlExec('RELEASE tx'); }
+  catch (e) { await sqlExec('ROLLBACK TO tx; RELEASE tx'); throw e; }
 }
 
 export function extractDomain(url) {
@@ -213,8 +229,8 @@ export function buildSearchWhere(q) {
 }
 
 
-function applySchema() {
-  db.exec(`
+async function applySchema() {
+  await sqlExec(`
     CREATE TABLE IF NOT EXISTS node (
       id             INTEGER PRIMARY KEY AUTOINCREMENT,
       parent_id      INTEGER REFERENCES node(id),
@@ -314,12 +330,12 @@ function applySchema() {
   `);
   // Migration: add order_by; seeds from position on first run only (try fails if column exists)
   try {
-    db.exec(`ALTER TABLE node ADD COLUMN order_by INTEGER NOT NULL DEFAULT 0`);
-    db.exec(`UPDATE node SET order_by = position`);
+    await sqlExec(`ALTER TABLE node ADD COLUMN order_by INTEGER NOT NULL DEFAULT 0`);
+    await sqlExec(`UPDATE node SET order_by = position`);
   } catch {}
 
   // chrome_id lookups always filter node_type too, so idx_chrome_type_uniq covers them
-  db.exec(`
+  await sqlExec(`
     DROP INDEX IF EXISTS idx_parent;
     DROP INDEX IF EXISTS idx_chrome;
     CREATE INDEX IF NOT EXISTS idx_parent_order ON node (parent_id, order_by);
@@ -328,7 +344,7 @@ function applySchema() {
   `);
 
   // Migration: the former single 'session' root is gone; its children become roots
-  db.exec(`
+  await sqlExec(`
     UPDATE node SET parent_id=NULL WHERE parent_id IN (SELECT id FROM node WHERE node_type='session');
     DELETE FROM node_tag WHERE node_id IN (SELECT id FROM node WHERE node_type='session');
     DELETE FROM node WHERE node_type='session';
@@ -337,7 +353,7 @@ function applySchema() {
   // updated_at tracks meaningful change only. Chrome-mirror churn (position, chrome_id,
   // favicon, win_rect, collapse) and renumbering (order_by) don't count; user moves
   // that only touch order_by set updated_at explicitly, which this trigger respects.
-  db.exec(`
+  await sqlExec(`
     DROP TRIGGER IF EXISTS node_touch;
     CREATE TRIGGER node_touch AFTER UPDATE ON node
     WHEN NEW.updated_at IS OLD.updated_at AND (
@@ -351,25 +367,25 @@ function applySchema() {
     END;
   `);
 
-  const count = sqlQuery('SELECT COUNT(*) c FROM quick_query')[0]?.c ?? 0;
-  if (+count === 0) seedDefaultQueries();
+  const count = (await sqlQuery('SELECT COUNT(*) c FROM quick_query'))[0]?.c ?? 0;
+  if (+count === 0) await seedDefaultQueries();
 }
 
 export const NEXT_ROOT_ORDER = `(SELECT COALESCE(MAX(order_by),-1)+1 FROM node WHERE parent_id IS NULL)`;
 
 export function rowsModified() {
-  return db.getRowsModified();
+  return sqlite3.changes(db);
 }
 
-export function cfgNum(key, def) {
-  const v = sqlQuery(`SELECT value FROM config WHERE key=?`, [key])[0]?.value;
+export async function cfgNum(key, def) {
+  const v = (await sqlQuery(`SELECT value FROM config WHERE key=?`, [key]))[0]?.value;
   return v != null && v !== '' && !isNaN(+v) ? +v : def;
 }
 
 // Re-pack order_by to 0..n-1 per parent (ties broken by id); pass parent ids to limit
 // scope (null = the root level). Ranks are materialized first because an UPDATE's
 // correlated subqueries see rows the same statement already modified.
-export function renumberOrderBy(parentIds = null) {
+export async function renumberOrderBy(parentIds = null) {
   let filter = '';
   if (parentIds) {
     const ids = parentIds.filter(p => p != null).map(p => Math.trunc(+p)).filter(Number.isFinite);
@@ -379,7 +395,7 @@ export function renumberOrderBy(parentIds = null) {
     ];
     filter = `WHERE ${conds.join(' OR ') || '0'}`;
   }
-  sqlExec(`
+  await sqlExec(`
     DROP TABLE IF EXISTS tmp_ord;
     CREATE TEMP TABLE tmp_ord AS
       SELECT id, ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY order_by, id) - 1 rk
@@ -400,8 +416,8 @@ export const winSubtree = idExpr => `
   ) SELECT id FROM ws`;
 
 // Returns [{id, chrome_id}] for all open, chrome-tracked descendants in DFS tree order
-export function getRecursiveOpenChildren(nodeId) {
-  return sqlQuery(`
+export async function getRecursiveOpenChildren(nodeId) {
+  return await sqlQuery(`
     WITH RECURSIVE d(id, chrome_id, is_open, node_type, path) AS (
       SELECT id, chrome_id, is_open, node_type, printf('%08d', order_by) FROM node WHERE parent_id=?
       UNION ALL
@@ -415,23 +431,23 @@ export function getRecursiveOpenChildren(nodeId) {
 }
 
 // Walks the parent chain to find the containing win node's chrome_id
-export function getWinChromeId(nodeId) {
-  const row = sqlQuery(`
+export async function getWinChromeId(nodeId) {
+  const row = (await sqlQuery(`
     WITH RECURSIVE anc(id, node_type, chrome_id, parent_id) AS (
       SELECT id, node_type, chrome_id, parent_id FROM node WHERE id=?
       UNION ALL
       SELECT n.id, n.node_type, n.chrome_id, n.parent_id FROM node n JOIN anc ON n.id=anc.parent_id
     )
     SELECT chrome_id FROM anc WHERE node_type='win' AND chrome_id IS NOT NULL LIMIT 1
-  `, [nodeId])[0];
+  `, [nodeId]))[0];
   return row?.chrome_id ?? null;
 }
 
-export function seedDefaultQueries() {
-  DEFAULT_QUICK_QUERIES.forEach((q, i) => {
-    sqlInsert(
+export async function seedDefaultQueries() {
+  for (const [i, q] of DEFAULT_QUICK_QUERIES.entries()) {
+    await sqlInsert(
       'INSERT INTO quick_query (label, sql, position, is_default) VALUES (?,?,?,1)',
       [q.label, q.sql, i]
     );
-  });
+  }
 }

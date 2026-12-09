@@ -1,5 +1,5 @@
 import {
-  sqlQuery, sqlRun, sqlExec, sqlInsert, persistDb, rowsModified,
+  sqlQuery, sqlRun, sqlExec, sqlInsert, rowsModified,
   buildSearchWhere, renumberOrderBy, bgState, NEXT_ROOT_ORDER,
 } from './bg-db.js';
 
@@ -9,15 +9,15 @@ const bareSql = s => String(s ?? '').replace(/;+\s*$/, '');
 
 // nodeId narrows the match to one node inside the condition query itself, so a per-tab
 // auto run doesn't evaluate the condition over the whole table.
-function matchRule(rule, nodeId = null) {
-  sqlExec(`DROP TABLE IF EXISTS tmp_rule_match; CREATE TEMP TABLE tmp_rule_match (id INTEGER PRIMARY KEY);`);
+async function matchRule(rule, nodeId = null) {
+  await sqlExec(`DROP TABLE IF EXISTS tmp_rule_match; CREATE TEMP TABLE tmp_rule_match (id INTEGER PRIMARY KEY);`);
   const only = nodeId == null ? '' : ` AND id = ${Math.trunc(+nodeId)}`;
   try {
     if (rule.condition_type === 'search') {
       const { where, params } = buildSearchWhere(rule.condition);
-      sqlRun(`INSERT OR IGNORE INTO tmp_rule_match SELECT id FROM node WHERE (${where})${only}`, params);
+      await sqlRun(`INSERT OR IGNORE INTO tmp_rule_match SELECT id FROM node WHERE (${where})${only}`, params);
     } else {
-      sqlRun(`INSERT OR IGNORE INTO tmp_rule_match SELECT id FROM (${bareSql(rule.condition)}) WHERE 1${only}`);
+      await sqlRun(`INSERT OR IGNORE INTO tmp_rule_match SELECT id FROM (${bareSql(rule.condition)}) WHERE 1${only}`);
     }
   } catch { return false; }
   return true;
@@ -25,20 +25,20 @@ function matchRule(rule, nodeId = null) {
 
 let autoRules = null;
 export function invalidateAutoRules() { autoRules = null; }
-const getAutoRules = () =>
-  autoRules ??= sqlQuery(`SELECT * FROM action_rule WHERE is_auto=1 ORDER BY position, id`);
+const getAutoRules = async () =>
+  autoRules ??= await sqlQuery(`SELECT * FROM action_rule WHERE is_auto=1 ORDER BY position, id`);
 
 // Finds the target window by title (config.window_name), creating it as a saved,
 // closed root-level window when absent. Numeric target_win_id is the legacy fallback
 // for rules saved before named targets existed.
-function resolveTargetWin(cfg) {
+async function resolveTargetWin(cfg) {
   if (!cfg.window_name) return cfg.target_win_id ?? null;
-  const row = sqlQuery(
+  const row = (await sqlQuery(
     `SELECT id FROM node WHERE node_type='win' AND title=? ORDER BY is_open DESC, updated_at DESC LIMIT 1`,
     [cfg.window_name]
-  )[0];
+  ))[0];
   if (row) return row.id;
-  return sqlInsert(
+  return await sqlInsert(
     `INSERT INTO node (node_type, title, is_open, is_saved, parent_id, order_by)
      VALUES ('win', ?, 0, 1, NULL, ${NEXT_ROOT_ORDER})`,
     [cfg.window_name]
@@ -47,20 +47,19 @@ function resolveTargetWin(cfg) {
 
 // Chrome-moves open tabs (chrome ids, in order) into the win node's window. A closed
 // win node is reopened around the first tab via windows.create({tabId}) — its own
-// saved children stay closed — and pendingWinAdopt keeps onWindowCreated from
-// inserting a duplicate win row.
+// saved children stay closed. The win node is bound before onWindowCreated runs
+// (it queues behind this handler), so no duplicate win row appears.
 export async function chromeMoveIntoWin(winId, tabChromeIds) {
   if (!tabChromeIds.length) return;
-  let winChromeId = sqlQuery(`SELECT chrome_id FROM node WHERE id=? AND is_open=1`, [winId])[0]?.chrome_id;
+  let winChromeId = (await sqlQuery(`SELECT chrome_id FROM node WHERE id=? AND is_open=1`, [winId]))[0]?.chrome_id;
   let rest = tabChromeIds;
   if (!winChromeId) {
     const [first, ...others] = tabChromeIds;
     rest = others;
     bgState.movingTabIds.set(first, Date.now());
-    bgState.pendingWinAdopt = { nodeId: winId, ts: Date.now() };
     const win = await chrome.windows.create({ tabId: first });
     winChromeId = win.id;
-    sqlRun(
+    await sqlRun(
       `UPDATE node SET is_open=1, chrome_id=?, relicons=?, win_rect=? WHERE id=?`,
       [win.id, win.type ?? 'normal', `${win.left}_${win.top}_${win.width}_${win.height}`, winId]
     );
@@ -72,10 +71,10 @@ export async function chromeMoveIntoWin(winId, tabChromeIds) {
 }
 
 const ACTIONS = {
-  add_tag(cfg) {
+  async add_tag(cfg) {
     if (!cfg.tag_id) return 0;
-    sqlRun(`INSERT OR IGNORE INTO node_tag (node_id, tag_id) SELECT id, ? FROM tmp_rule_match`, [cfg.tag_id]);
-    return rowsModified();
+    await sqlRun(`INSERT OR IGNORE INTO node_tag (node_id, tag_id) SELECT id, ? FROM tmp_rule_match`, [cfg.tag_id]);
+    return await rowsModified();
   },
 
   // Deletes matched subtrees (like delete_node) after the optional age gate, closing
@@ -84,14 +83,14 @@ const ACTIONS = {
   async delete(cfg) {
     const days = +(cfg.delay_days ?? 0);
     if (days > 0) {
-      sqlRun(
+      await sqlRun(
         `DELETE FROM tmp_rule_match WHERE id NOT IN (SELECT id FROM node WHERE updated_at <= datetime('now', ?))`,
         [`-${days} days`]
       );
     }
-    const count = sqlQuery(`SELECT COUNT(*) c FROM tmp_rule_match`)[0].c;
+    const count = (await sqlQuery(`SELECT COUNT(*) c FROM tmp_rule_match`))[0].c;
     if (!count) return 0;
-    sqlExec(`
+    await sqlExec(`
       DROP TABLE IF EXISTS tmp_doomed;
       CREATE TEMP TABLE tmp_doomed AS
         WITH RECURSIVE d(id) AS (
@@ -100,15 +99,15 @@ const ACTIONS = {
           SELECT n.id FROM node n JOIN d ON n.parent_id = d.id
         ) SELECT id FROM d;
     `);
-    sqlExec(`
+    await sqlExec(`
       DELETE FROM node_tag     WHERE node_id     IN (SELECT id FROM tmp_doomed);
       DELETE FROM win_auto_tag WHERE win_node_id IN (SELECT id FROM tmp_doomed);
     `);
-    const closers = sqlQuery(`
+    const closers = (await sqlQuery(`
       DELETE FROM node WHERE id IN (SELECT id FROM tmp_doomed)
       RETURNING node_type, chrome_id, is_open`
-    ).filter(r => r.is_open && r.chrome_id);
-    sqlExec(`DROP TABLE tmp_doomed`);
+    )).filter(r => r.is_open && r.chrome_id);
+    await sqlExec(`DROP TABLE tmp_doomed`);
     for (const w of closers.filter(r => r.node_type === 'win')) {
       try { await chrome.windows.remove(w.chrome_id); } catch {}
     }
@@ -124,30 +123,30 @@ const ACTIONS = {
   // closed, the window is reopened around the first such tab — without opening the
   // window's own saved children — and the rest are chrome-moved into it.
   async move(cfg) {
-    const winId = resolveTargetWin(cfg);
+    const winId = await resolveTargetWin(cfg);
     if (winId == null) return 0;
-    sqlRun(
+    await sqlRun(
       `DELETE FROM tmp_rule_match WHERE id NOT IN
          (SELECT id FROM node WHERE node_type='tab' AND parent_id IS NOT ? AND id != ?)`,
       [winId, winId]
     );
-    const moved = sqlQuery(`
+    const moved = await sqlQuery(`
       SELECT n.id, n.parent_id, n.chrome_id, n.is_open
       FROM node n JOIN tmp_rule_match m ON m.id = n.id ORDER BY n.order_by, n.id`);
     if (!moved.length) return 0;
 
     do {
-      sqlRun(`
+      await sqlRun(`
         UPDATE node SET parent_id = (SELECT p.parent_id FROM node p WHERE p.id = node.parent_id)
         WHERE parent_id IN (SELECT id FROM tmp_rule_match)
           AND id NOT IN (SELECT id FROM tmp_rule_match)`);
-    } while (rowsModified());
+    } while (await rowsModified());
 
-    const base = sqlQuery(
+    const base = (await sqlQuery(
       `SELECT COALESCE(MAX(order_by),-1)+1 b FROM node
        WHERE parent_id=? AND id NOT IN (SELECT id FROM tmp_rule_match)`, [winId]
-    )[0].b;
-    sqlExec(`
+    ))[0].b;
+    await sqlExec(`
       DROP TABLE IF EXISTS tmp_rank;
       CREATE TEMP TABLE tmp_rank AS
         SELECT n.id, ROW_NUMBER() OVER (ORDER BY n.order_by, n.id) - 1 rk
@@ -157,25 +156,24 @@ const ACTIONS = {
       WHERE id IN (SELECT id FROM tmp_rank);
       DROP TABLE tmp_rank;
     `);
-    renumberOrderBy([...new Set([winId, ...moved.map(t => t.parent_id)])]);
+    await renumberOrderBy([...new Set([winId, ...moved.map(t => t.parent_id)])]);
     await chromeMoveIntoWin(winId, moved.filter(t => t.is_open && t.chrome_id).map(t => t.chrome_id));
     return moved.length;
   },
 
-  save_on_close() {
-    sqlRun(`
+  async save_on_close() {
+    await sqlRun(`
       UPDATE node SET is_saved=1
       WHERE id IN (SELECT id FROM tmp_rule_match) AND node_type='tab' AND is_saved=0`);
-    return rowsModified();
+    return await rowsModified();
   },
 };
 
 export async function executeActionRule(rule) {
-  if (!matchRule(rule)) return 0;
+  if (!await matchRule(rule)) return 0;
   const cfg = rule.config ? JSON.parse(rule.config) : {};
   const count = ACTIONS[rule.action_type] ? await ACTIONS[rule.action_type](cfg) : 0;
-  sqlExec(`DROP TABLE IF EXISTS tmp_rule_match`);
-  await persistDb();
+  await sqlExec(`DROP TABLE IF EXISTS tmp_rule_match`);
   return count;
 }
 
@@ -186,15 +184,15 @@ export async function executeActionRule(rule) {
 // action (delete/move) removed the node.
 export async function applyAutoRules(nodeId) {
   let count = 0;
-  for (const rule of getAutoRules()) {
-    if (!matchRule(rule, nodeId)) continue;
-    if (!sqlQuery(`SELECT 1 FROM tmp_rule_match LIMIT 1`).length) continue;
+  for (const rule of await getAutoRules()) {
+    if (!await matchRule(rule, nodeId)) continue;
+    if (!(await sqlQuery(`SELECT 1 FROM tmp_rule_match LIMIT 1`)).length) continue;
     try {
       const cfg = rule.config ? JSON.parse(rule.config) : {};
       count += ACTIONS[rule.action_type] ? await ACTIONS[rule.action_type](cfg) : 0;
     } catch {}
-    if (!sqlQuery(`SELECT 1 FROM node WHERE id=?`, [nodeId]).length) break;
+    if (!(await sqlQuery(`SELECT 1 FROM node WHERE id=?`, [nodeId])).length) break;
   }
-  sqlExec(`DROP TABLE IF EXISTS tmp_rule_match`);
+  await sqlExec(`DROP TABLE IF EXISTS tmp_rule_match`);
   return count;
 }

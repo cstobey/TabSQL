@@ -3,9 +3,6 @@
   "scripts": {
     "build:cm": "esbuild scripts/codemirror.entry.js --bundle --format=esm --minify --legal-comments=eof --outfile=lib/codemirror.js"
   },
-  "dependencies": {
-    "sql.js": "^1.14.1"
-  },
   "devDependencies": {
     "@codemirror/autocomplete": "^6.20.3",
     "@codemirror/commands": "^6.11.1",

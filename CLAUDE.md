@@ -2,7 +2,7 @@
 
 ## What this is
 
-Chrome extension (Manifest V3) that manages browser tabs in a persistent tree view backed by an in-browser SQLite database (sql.js / WASM). No native host, no server — everything runs inside the extension.
+Chrome extension (Manifest V3) that manages browser tabs in a persistent tree view backed by an in-browser SQLite database (wa-sqlite / WASM over IndexedDB). No native host, no server — everything runs inside the extension.
 
 ## File map
 
@@ -12,11 +12,11 @@ Chrome extension (Manifest V3) that manages browser tabs in a persistent tree vi
 | `tree.js` | Sidebar ES module entry point. Imports all `js/*.js` modules and runs the boot sequence (loadDateFormat + syncFocusState + loadTags → load, loadQuickQueries, loadTheme). |
 | `index.html` | Sidebar shell — all CSS lives here. Loads `tree.js` as `type="module"`. |
 | `manifest.json` | Extension manifest. Background type `"module"`. Permissions: `tabs`, `tabGroups`, `windows`, `storage`, `unlimitedStorage`, `clipboardWrite`. |
-| `sql-wasm.js` / `sql-wasm.wasm` | sql.js library — SQLite compiled to WASM. Exports `initSqlJs`. |
+| `lib/wa-sqlite/` | Vendored wa-sqlite v1.2.0 (upstream layout kept so relative imports resolve): `dist/wa-sqlite-async.{mjs,wasm}` (Asyncify build), `src/sqlite-api.js`, `src/examples/IDBMirrorVFS.js` (storage), `src/examples/MemoryVFS.js` (legacy import only). npm is unreachable from this environment; files were fetched from the GitHub release tag. |
 | `lib/codemirror.js` | Vendored CodeMirror 6 bundle (committed). Built by `npm install && npm run build:cm` from `scripts/codemirror.entry.js` (a re-export list — add an export there when `js/sql-editor.js` needs a new CM symbol, then rebuild). Upstream CM moved off GitHub to code.haverbeke.berlin; npm packages are still current. |
 | `js/sql-editor.js` | `createSqlEditor(parent, { onRun, placeholderText })` — CodeMirror SQL editor (SQLite dialect, theme via CSS vars, Tab = accept/open completion, Mod-Enter = run). Returns a textarea-like `{ value, focus, setSchema }`. |
 | `js/common.js` | Shared pure logic used by both the service worker and the sidebar: `parseSearchTerms`. No DOM, Chrome API, or SQL dependencies. |
-| `js/bg-db.js` | DB init, schema (`applySchema`), persistence, SQL helpers (`sqlQuery`, `sqlRun` — via an LRU prepared-statement cache cleared before every export — `sqlInsert`, `sqlExec`, `rowsModified`), `buildSearchWhere`, `renumberOrderBy`, `NEXT_ROOT_ORDER`, `cfgNum`, `winSubtree` (SQL for a win's descendant ids, stopping at nested wins — use instead of `node_tree` for one window), `getRecursiveOpenChildren`, `getWinChromeId`, `bgState`, `takePendingAdopt`/`dropPendingAdopts`. |
+| `js/bg-db.js` | DB init, schema (`applySchema`), `withDb` (entry-point mutex + transaction), SQL helpers — all async — (`sqlQuery`, `sqlRun` — via an LRU prepared-statement cache — `sqlInsert`, `sqlExec`, `inTransaction` (savepoint), `rowsModified`), `buildSearchWhere`, `renumberOrderBy`, `NEXT_ROOT_ORDER`, `cfgNum`, `winSubtree` (SQL for a win's descendant ids, stopping at nested wins — use instead of `node_tree` for one window), `getRecursiveOpenChildren`, `getWinChromeId`, `bgState`, `MOVE_SENTINEL_TTL_MS`. |
 | `js/bg-rules.js` | Rule engine: `executeActionRule` (batch SQL per action via `tmp_rule_match`), `applyAutoRules` (all `is_auto` rules against one node at tab add/refresh; the node id is pushed into the condition query, and the rule list is cached until `invalidateAutoRules` — called on rule save/delete and non-SELECT `bulk_exec`/`exec_raw`), `chromeMoveIntoWin` (chrome-move open tabs into a win node, reopening it around the first tab if closed). |
 | `js/bg-sync.js` | Chrome event handlers (`onTab*`, `onWindow*`, `onTabGroup*`), `resync`, `initialize`, `adoptWindows`/`mergeWindow`/`scheduleAdoption` (restore adoption), `dedupeWindows`, `chromeReparentTab`, `cascadeChildrenToChrome`, `graftTabs` (bind new Chrome tabs to existing nodes, removing raced strays), `queueWindowPositions` (50ms-coalesced position refresh), `updateBadge` (skips unchanged counts), `upsertTabGroup`. |
 | `js/bg-popup.js` | `openOrFocusPopup`, `onBoundsChanged` (saves popup geometry to config), toolbar/command listeners. |
@@ -152,14 +152,14 @@ Every `is_auto` rule (any action type) also runs per-node via `applyAutoRules(no
 
 `background.js` is an ES module MV3 service worker (`"type": "module"` in manifest). It imports from `js/bg-*.js` and `js/common.js`. Each `bg-*.js` file exports the functions it provides; event listeners in `bg-sync.js` and `bg-popup.js` register as side effects of import. `handleMessage` (the big switch) and the `onMessage` listener live in `background.js` itself.
 
-Shared mutable service-worker state (`pendingAdopts`, `pendingWinAdopt`, `adoptedTabIds`, `movingTabIds`) lives in `bgState` exported from `js/bg-db.js` and imported by `bg-rules.js`, `bg-sync.js` and `background.js`.
+Shared mutable service-worker state (`adoptedTabIds`, `movingTabIds`) lives in `bgState` exported from `js/bg-db.js` and imported by `bg-rules.js`, `bg-sync.js` and `background.js`.
 
 ### The two-tree sync contract
 
 Chrome's live tabs/windows/groups and the TabSQL tree are reconciled with an asymmetric rule:
 - **TabSQL-initiated moves** (`move_node`, drag in the tree) move the node AND its open descendants in Chrome (`cascadeChildrenToChrome`, DFS via recursive CTE) — referer relationships are preserved.
 - **Chrome-initiated moves** (tab-strip drag → `onMoved`, cross-window drag → `onDetached`/`onAttached`, group membership change → `onUpdated.groupId`) reparent ONLY the moved node (`chromeReparentTab`): its children splice onto its former parent, and the node lands under the group/window Chrome reports at the order slot implied by its tab index.
-- `movingTabIds` (5s TTL) marks our own programmatic `chrome.tabs.move` calls so their echo events only refresh `position` instead of re-reparenting. `onDetached` must never consume the sentinel — the following `onAttached` needs it.
+- `movingTabIds` (30s TTL — echo events queue behind the whole handler under `withDb`) marks our own programmatic `chrome.tabs.move` calls so their echo events only refresh `position` instead of re-reparenting. `onDetached` must never consume the sentinel — the following `onAttached` needs it.
 - Divergence is legal: a tab node may live under a closed window in the tree while its Chrome tab is open elsewhere. Close paths skip nodes whose `chrome_id` is still live in another window.
 
 `tree.js` is an ES module entry point. It imports all sidebar sub-modules (which register their own event listeners as side effects on import) then runs the boot sequence. Shared mutable state lives in `js/state.js` as a single exported `state` object; all modules import and mutate it directly.
@@ -195,14 +195,8 @@ function upsertNode(node) {
 ```
 Safe to call with `{ id, note_text: val }` — won't clobber other fields.
 
-### pendingAdopts + graftTabs — reopen saved tabs without duplicate nodes
-Handlers that open Chrome tabs for existing nodes (`open_saved_tab`, `open_saved_window`, `open_search_in_window`) push `{nodeId, url}` onto `bgState.pendingAdopts` BEFORE `create()`; an `onTabCreated` that beats the promise grafts the chrome identity onto the node matching its URL (5s TTL) — parent, order_by and is_saved untouched. After the promise the handler drops its entries, adds the tab ids to `adoptedTabIds` and calls `graftTabs` (idempotent), which also splices out any unsaved stray node an unmatched event inserted. `open_saved_tab` opens the tab inside its tree window at the index implied by DFS order, reopening a closed window (via `pendingWinAdopt`) around just that tab.
-
-### pendingWinAdopt — reopen a window node without a duplicate win row
-Set before any `chrome.windows.create` that should bind to an EXISTING win node (`open_saved_window`, move-rule reopen). `onWindowCreated` consumes it (5s TTL, single-shot) instead of inserting a fresh win node — closes the race between the create() promise and the event.
-
-### adoptedTabIds — bulk tab reopen
-Handlers that open tabs for existing nodes (`open_saved_window`, `open_search_in_window`) add the new Chrome tab IDs to `adoptedTabIds`; `onTabCreated` skips any ID in this set.
+### Reopening existing nodes — graftTabs + adoptedTabIds
+Handlers that open Chrome tabs/windows for existing nodes (`open_saved_tab`, `open_saved_window`, `open_search_in_window`, move-rule `chromeMoveIntoWin`) bind them before returning: windows via a direct `UPDATE ... chrome_id`, tabs via `graftTabs` plus `adoptedTabIds`. Because `withDb` serializes entry points, the resulting `onWindowCreated`/`onTabCreated` run only after the handler commits, so they find the window already bound and skip adopted tab ids — no duplicate nodes, no TTL races. `graftTabs` additionally splices out any unsaved stray node holding one of the chrome ids. `open_saved_tab` opens the tab inside its tree window at the index implied by DFS order, reopening a closed window around just that tab (its other saved tabs stay closed).
 
 ### Restore adoption (restart / session-restore recovery)
 Chrome reuses small integer ids across restarts, so `initialize()` detects a new browser session via a `chrome.storage.session` marker (cleared on restart) and NULLs every stored `chrome_id` first. `resync()` then inserts the restored windows as fresh nodes and `adoptWindows()` merges them back: fresh windows (node created < 3 min ago) are scored against candidates (stale-open, or closed-saved with `updated_at` ≥ `MAX(updated_at older than 1h) - adopt_candidate_hours` — anchored at last pre-restore activity so the restore's own churn is ignored and long browser downtime doesn't age candidates out) by URL-multiset overlap of their tabs; a merge needs ≥ half the fresh tabs matched (err toward duplication) and pairing is greedy best-score, unique both sides. `mergeWindow(from, into, fromLive)` grafts chrome ids onto the old nodes — tabs pair by (url, rank), groups by (title, rank) — so tree placement survives; paired from-nodes carry tags/is_saved/notes over; unpaired children reparent under the adopted window. Both it and `dedupeWindows` need `tmp_live` (`fillLiveTable`).
@@ -224,14 +218,13 @@ All messages: `{ to: 'background', cmd, payload }` → response `{ ok, data }` o
 |---|---|---|
 | `bulk_exec` | `{ sql }` | `{ rows }` |
 | `upsert_node` | `{ node }` | `{ id }` — inserts without `parent_id` land at the root level |
-| `import_nodes` | `{ nodes[] }` | `{ count }` — bulk insert in one transaction + one persist; each node's `parent` is an index into `nodes` (parents first, null = root) |
-| `flush_db` | — | saves the DB now instead of after the debounce (sent on sidebar `pagehide`) |
+| `import_nodes` | `{ nodes[] }` | `{ count }` — bulk insert in one savepoint; each node's `parent` is an index into `nodes` (parents first, null = root) |
 | `exec_raw` | `{ sql }` | multi-statement `db.exec` in one transaction (SQL import) |
 | `delete_node` | `{ id }` | `{ closeTabs }` — cascade-deletes all descendants + node_tag/win_auto_tag cleanup (recursive CTE); returns open tab chrome ids in the subtree for the sidebar to close |
 | `get_tree` | `{ rootId?, all? }` | `{ rows, stats? }` — sidebar rows (the columns the sidebar renders + `child_count`, `is_dup`, `tags` JSON array): children of `rootId` (null = root level), descending only into expanded nodes unless `all`; `stats` (`nodes`, `open_tabs`, `open_wins`) when no `rootId` |
 | `move_node` | `{ id, parent_id, order_by }` | TabSQL-side move: chrome-moves the tab and cascades open descendants |
 | `search` | `{ q }` | `{ matchedCount, visibleIds, rows }` — supports field-prefix syntax; `rows` (get_tree shape) cover matches + ancestors so collapsed hits can render |
-| `open_saved_tab` | `{ nodeId }` | reopens a closed tab node in its tree window (see pendingAdopts) |
+| `open_saved_tab` | `{ nodeId }` | reopens a closed tab node in its tree window (see Reopening existing nodes) |
 | `open_saved_window` | `{ winNodeId }` | reopens all saved descendant tabs (DFS order) into a new window; nodes keep is_saved=1 |
 | `save_window` | `{ winNodeId }` | marks win + all descendant tabs saved, then closes the Chrome window |
 | `move_to_new_window` | `{ id }` | `{ moved }` — reparents the subtree under a new root win node; open tabs (DFS order) chrome-move into a new window via `chromeMoveIntoWin`; live groups in the subtree become folders (chrome_id NULL) |
@@ -341,9 +334,9 @@ Debounced `load()` call (600ms) triggered by Chrome tab/window events and after 
 ## Known constraints
 
 - Bash sandbox is broken in this environment (bwrap fails: `Can't mount tmpfs on .../.aws`) — use Read/Edit/Write tools directly; ask the user to run shell commands
-- sql.js WASM requires `'wasm-unsafe-eval'` in the extension's CSP (already in manifest.json)
+- wa-sqlite WASM requires `'wasm-unsafe-eval'` in the extension's CSP (already in manifest.json)
 - The code assumes the bundled SQLite supports window functions (≥3.25) and `RETURNING` (≥3.35)
 - SQLite gotcha: correlated subqueries in an UPDATE see rows the same statement already modified — snapshot ranks into a temp table first (see `renumberOrderBy`)
-- sql.js `bind` takes EITHER a positional array or an all-named object (`:name`) — never mix `?` with named params in one statement
+- `sqlQuery`/`sqlRun` params are EITHER a positional array or an all-named object keyed with the prefix (`{':name': v}`) — never mix `?` with named params in one statement. Only the first statement of the SQL runs; use `sqlExec` for multi-statement scripts (not cached, no params)
 - Service workers are terminated by Chrome when idle and restart on next event — `initialize()` must be idempotent; a `chrome.storage.session` marker distinguishes SW restarts (chrome_ids valid) from browser restarts (all chrome_ids invalid, nulled before resync)
-- The DB image lives in IndexedDB (`tabsql` / store `db` / key `main`) as a `Uint8Array`; a legacy `chrome.storage.local` `tabsql_db_v1` number array is migrated once at init. `persistDb()` is a 1s debounce (sync, no need to await); `flushDb()` skips the debounce (sidebar `pagehide` → `flush_db`, manual ↺ `resync`, `runtime.onSuspend`), no-ops when nothing changed, and defers to the end of the last in-flight handler; the save runs `db.export()`, which closes and reopens the sql.js DB and drops TEMP tables, so it's deferred while any `whileBusy` entry point (message handler, `guard`ed Chrome listener, `initialize`, `scheduleAdoption`) is in flight. New async entry points that touch TEMP tables across an `await` must be wrapped in `whileBusy`. sql.js can't save incrementally: `export()` always copies the whole file.
+- Storage is wa-sqlite + `IDBMirrorVFS` (IndexedDB database `tabsql-mirror`): the DB lives in memory and each commit writes only changed pages; `PRAGMA synchronous=normal` doesn't wait for that write, `locking_mode=exclusive`, `temp_store=memory`. Every SQL helper is async. ALL DB access must run inside `withDb(fn)` — message handler, `guard`ed Chrome listeners, `initialize`, `scheduleAdoption`, `queueWindowPositions`, bg-popup. It serializes entry points (cached statements and TEMP tables are shared, and awaits would otherwise interleave them) and wraps each in BEGIN/COMMIT, so one handler = one IndexedDB write; partial work commits even when the handler throws. Never call `withDb` from inside an entry point (deadlock) — nested atomicity uses `inTransaction` (SAVEPOINT). Consequences: statements that can't run in a transaction (`VACUUM`, user `BEGIN`/`COMMIT`) fail in `bulk_exec`; Chrome events arriving while a handler awaits Chrome queue behind it. On first boot with an empty mirror DB, `importLegacy` copies the sql.js-era image (IndexedDB `tabsql`/`db`/`main`) once; that old database is left in place as a backup.
