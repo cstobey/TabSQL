@@ -1,24 +1,15 @@
 import { state } from './state.js';
 import { db } from './db-api.js';
 import { escHtml, setStatus, nodeIcon, nodeLabel, highlightText, childrenOf, fmtDate, setNodes, mergeNodes } from './helpers.js';
-import { syncFocusState, applyFocusHighlights } from './focus.js';
+import { applyFocusHighlights } from './focus.js';
 
+// Focus state is kept live by onActivated/onFocusChanged (synced at boot and on ↺);
+// tags ride along on each row, so a refresh is one round trip.
 export async function load() {
   setStatus('Loading…');
   try {
-    await syncFocusState();
-    const [tree, tagsR, nodeTagsR] = await Promise.all([
-      db.send('get_tree'),
-      db.send('get_tags'),
-      db.send('get_all_node_tags'),
-    ]);
+    const tree = await db.send('get_tree');
     setNodes(tree?.rows ?? []);
-    state.allTags  = tagsR?.rows ?? [];
-    state.nodeTagsMap = {};
-    for (const nt of (nodeTagsR?.rows ?? [])) {
-      if (!state.nodeTagsMap[nt.node_id]) state.nodeTagsMap[nt.node_id] = [];
-      state.nodeTagsMap[nt.node_id].push({ id: nt.id, name: nt.name, color: nt.color });
-    }
     const q = document.getElementById('search').value.trim();
     await render(state.allNodes, q);
     if (q) return;  // render already set the result count
@@ -35,6 +26,33 @@ export async function loadTags() {
   state.allTags = r?.rows ?? [];
 }
 
+export function tagChipsHtml(tags) {
+  return tags?.length
+    ? `<span class="tag-chips">${tags.map(t =>
+        `<span class="tag-chip" style="background:${escHtml(t.color)}">${escHtml(t.name)}</span>`
+      ).join('')}</span>`
+    : '';
+}
+
+export function noteRowHtml(id, depth, innerHtml) {
+  return `<div class="note-row" data-note-for="${id}" style="padding-left:calc(var(--date-w) + ${depth * 16 + 20}px)"><span class="note-bar">│</span>${innerHtml}</div>`;
+}
+
+// One shared hover toolbar instead of five buttons per row; events.js moves it into
+// the hovered row and fills it from this.
+export function actionsHtml(n) {
+  const isOpen = !!n.is_open;
+  const btn = (cls, title, glyph) => `<button class="act ${cls}" data-id="${n.id}" title="${title}">${glyph}</button>`;
+  return [
+    btn('act-edit', 'Edit note', '✎'),
+    n.node_type === 'tab' && isOpen ? btn('act-pin', n.is_pinned ? 'Unpin' : 'Pin', '📌') : '',
+    n.node_type !== 'win' ? btn('act-new-win', 'Move to new window', '⬡') : '',
+    n.node_type === 'tab' && isOpen ? btn('act-save', 'Save &amp; close', '💾')
+      : n.node_type === 'win' && isOpen ? btn('act-save-win', 'Save &amp; close window', '💾') : '',
+    btn('act-del', 'Delete', '✕'),
+  ].join('');
+}
+
 export function buildTree(parentId = null, depth = 0, searchOpts = null) {
   const allChildren = childrenOf(parentId);
   const children    = searchOpts
@@ -48,84 +66,31 @@ export function buildTree(parentId = null, depth = 0, searchOpts = null) {
       : n.child_count;
     const hasKids = kidCount > 0;
     const isColl  = searchOpts ? false : !!n.is_collapsed;
-    const isOpen  = n.is_open === 1;
-    const indent  = depth * 16;
-    const label   = nodeLabel(n);
-    const icon    = nodeIcon(n);
     const isTab   = n.node_type === 'tab';
+    const label   = nodeLabel(n);
+    const hl      = s => searchOpts ? highlightText(s, searchOpts.q) : escHtml(s);
 
     const winType = n.node_type === 'win' && n.relicons && n.relicons !== 'normal'
       ? `<span class="badge" style="color:var(--accent);opacity:.7">${escHtml(n.relicons)}</span>` : '';
     const badge   = hasKids ? `<span class="badge">${kidCount}</span>` : '';
-    const toggle  = hasKids
-      ? `<span class="toggle">${isColl ? '▶' : '▼'}</span>`
-      : `<span class="toggle"></span>`;
-
-    let faviconHtml = '';
-    if (n.favicon_url && n.favicon_url.startsWith('http')) {
-      faviconHtml = `<img class="favicon" src="${escHtml(n.favicon_url)}" onerror="this.style.display='none'">`;
-    }
-
-    const labelHtml = searchOpts ? highlightText(label, searchOpts.q) : escHtml(label);
-    const noteText  = n.note_text || '';
-    const noteHtml  = searchOpts ? highlightText(noteText, searchOpts.q) : escHtml(noteText);
-    const isDup     = !!n.is_dup;
-    const dupIndicator   = isDup       ? `<span class="dup-dot" title="Duplicate URL"></span>` : '';
-    const savedIndicator = n.is_saved && (isTab || n.node_type === 'win')
-      ? `<span class="saved-dot" title="Saved"></span>` : '';
-    const pinIndicator   = n.is_pinned ? `<span class="pin-indicator" title="Pinned">📌</span>` : '';
-
-    const nodeTags = state.nodeTagsMap[n.id] ?? [];
-    const tagChipsHtml = nodeTags.length
-      ? `<span class="tag-chips">${nodeTags.map(t =>
-          `<span class="tag-chip" style="background:${escHtml(t.color)}">${escHtml(t.name)}</span>`
-        ).join('')}</span>`
-      : '';
-
-    const editBtn = `<button class="act act-edit" data-id="${n.id}" title="Edit note">✎</button>`;
-    const saveBtn = (n.node_type === 'tab' && isOpen)
-      ? `<button class="act act-save" data-id="${n.id}" title="Save &amp; close">💾</button>`
-      : (n.node_type === 'win' && isOpen)
-        ? `<button class="act act-save-win" data-id="${n.id}" title="Save &amp; close window">💾</button>`
-        : '';
-    const pinBtn  = (n.node_type === 'tab' && n.is_open)
-      ? `<button class="act act-pin" data-id="${n.id}" title="${n.is_pinned ? 'Unpin' : 'Pin'}">📌</button>`
-      : '';
-    const newWinBtn = n.node_type !== 'win'
-      ? `<button class="act act-new-win" data-id="${n.id}" title="Move to new window">⬡</button>`
-      : '';
-    const delBtn  = `<button class="act act-del" data-id="${n.id}" title="Delete">✕</button>`;
-    const actions = `<span class="actions">${editBtn}${pinBtn}${newWinBtn}${saveBtn}${delBtn}</span>`;
-    const upd     = fmtDate(n.updated_at);
-    const noteRow = `<div class="note-row${noteText ? '' : ' empty'}" data-note-for="${n.id}"
-                         style="padding-left:calc(var(--date-w) + ${indent + 20}px)">
-                      <span class="note-bar">│</span>
-                      <span class="note-text">${noteHtml}</span>
-                    </div>`;
-
-    const cls = ['node', isOpen && isTab ? 'open-tab' : '', n.id === state.selected ? 'selected' : '']
-      .filter(Boolean).join(' ');
-
+    const toggle  = `<span class="toggle">${hasKids ? (isColl ? '▶' : '▼') : ''}</span>`;
+    const icon    = n.favicon_url?.startsWith('http')
+      ? `<img class="favicon" src="${escHtml(n.favicon_url)}" onerror="this.style.display='none'">`
+      : `<span class="icon">${nodeIcon(n)}</span>`;
+    const saved   = n.is_saved && (isTab || n.node_type === 'win') ? `<span class="saved-dot" title="Saved"></span>` : '';
+    const dup     = n.is_dup    ? `<span class="dup-dot" title="Duplicate URL"></span>` : '';
+    const pin     = n.is_pinned ? `<span class="pin-indicator" title="Pinned">📌</span>` : '';
+    const cls     = `node${n.is_open && isTab ? ' open-tab' : ''}${n.id === state.selected ? ' selected' : ''}`;
+    const noteRow = n.note_text ? noteRowHtml(n.id, depth, `<span class="note-text">${hl(n.note_text)}</span>`) : '';
     const kidHtml = hasKids && !isColl ? buildTree(n.id, depth + 1, searchOpts) : '';
 
-    return `<div class="${cls}" data-id="${n.id}" data-type="${n.node_type}" data-depth="${depth}"
-                 draggable="true" title="${escHtml(n.url || '')}">
-              <span class="upd" title="Updated ${escHtml(upd.full)}">${escHtml(upd.short)}</span>
-              <span class="indent" style="width:${indent}px"></span>
-              ${toggle}
-              ${savedIndicator}
-              ${dupIndicator}
-              ${pinIndicator}
-              ${faviconHtml || `<span class="icon">${icon}</span>`}
-              <span class="label-group">
-                <span class="label ${label ? '' : 'muted'}">${labelHtml}</span>
-                ${tagChipsHtml}
-              </span>
-              ${winType}${badge}
-              ${actions}
-            </div>
-            ${noteRow}
-            ${kidHtml}`;
+    return `<div class="${cls}" data-id="${n.id}" data-type="${n.node_type}" data-depth="${depth}" draggable="true" title="${escHtml(n.url || '')}">`
+      + `<span class="upd" data-ts="${escHtml(n.updated_at ?? '')}">${escHtml(fmtDate(n.updated_at))}</span>`
+      + `<span class="indent" style="width:${depth * 16}px"></span>`
+      + toggle + saved + dup + pin + icon
+      + `<span class="label-group"><span class="label${label ? '' : ' muted'}">${hl(label)}</span>${tagChipsHtml(n.tags)}</span>`
+      + winType + badge
+      + `</div>${noteRow}${kidHtml}`;
   }).join('');
 }
 

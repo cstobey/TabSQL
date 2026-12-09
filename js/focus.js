@@ -15,12 +15,9 @@ export async function syncFocusState() {
 export function applyFocusHighlights() {
   const treeEl = document.getElementById('tree');
   treeEl.querySelectorAll('.focus-active').forEach(el => el.classList.remove('focus-active'));
-  for (const chromeId of state.focusState.activeTabChromeIds) {
-    const node = state.allNodes.find(n => n.chrome_id === chromeId);
-    if (node) treeEl.querySelector(`[data-id="${node.id}"]`)?.classList.add('focus-active');
-  }
-  if (state.focusState.focusedWinChromeId) {
-    const winNode = state.allNodes.find(n => n.node_type === 'win' && n.is_open && n.chrome_id === state.focusState.focusedWinChromeId);
-    if (winNode) treeEl.querySelector(`[data-id="${winNode.id}"]`)?.classList.add('focus-active');
+  const ids = [...state.focusState.activeTabChromeIds].map(c => state.tabByChrome.get(c)?.id);
+  ids.push(state.winByChrome.get(state.focusState.focusedWinChromeId)?.id);
+  for (const id of ids) {
+    if (id != null) treeEl.querySelector(`.node[data-id="${id}"]`)?.classList.add('focus-active');
   }
 }

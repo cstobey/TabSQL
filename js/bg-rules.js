@@ -7,18 +7,26 @@ import {
 // SQL conditions must yield an `id` column; a failing condition matches nothing.
 const bareSql = s => String(s ?? '').replace(/;+\s*$/, '');
 
-function matchRule(rule) {
+// nodeId narrows the match to one node inside the condition query itself, so a per-tab
+// auto run doesn't evaluate the condition over the whole table.
+function matchRule(rule, nodeId = null) {
   sqlExec(`DROP TABLE IF EXISTS tmp_rule_match; CREATE TEMP TABLE tmp_rule_match (id INTEGER PRIMARY KEY);`);
+  const only = nodeId == null ? '' : ` AND id = ${Math.trunc(+nodeId)}`;
   try {
     if (rule.condition_type === 'search') {
       const { where, params } = buildSearchWhere(rule.condition);
-      sqlRun(`INSERT OR IGNORE INTO tmp_rule_match SELECT id FROM node WHERE ${where}`, params);
+      sqlRun(`INSERT OR IGNORE INTO tmp_rule_match SELECT id FROM node WHERE (${where})${only}`, params);
     } else {
-      sqlRun(`INSERT OR IGNORE INTO tmp_rule_match SELECT id FROM (${bareSql(rule.condition)})`);
+      sqlRun(`INSERT OR IGNORE INTO tmp_rule_match SELECT id FROM (${bareSql(rule.condition)}) WHERE 1${only}`);
     }
   } catch { return false; }
   return true;
 }
+
+let autoRules = null;
+export function invalidateAutoRules() { autoRules = null; }
+const getAutoRules = () =>
+  autoRules ??= sqlQuery(`SELECT * FROM action_rule WHERE is_auto=1 ORDER BY position, id`);
 
 // Finds the target window by title (config.window_name), creating it as a saved,
 // closed root-level window when absent. Numeric target_win_id is the legacy fallback
@@ -178,10 +186,9 @@ export async function executeActionRule(rule) {
 // action (delete/move) removed the node.
 export async function applyAutoRules(nodeId) {
   let count = 0;
-  for (const rule of sqlQuery(`SELECT * FROM action_rule WHERE is_auto=1 ORDER BY position, id`)) {
-    if (!matchRule(rule)) continue;
-    sqlRun(`DELETE FROM tmp_rule_match WHERE id IS NOT ?`, [nodeId]);
-    if (!sqlQuery(`SELECT COUNT(*) c FROM tmp_rule_match`)[0].c) continue;
+  for (const rule of getAutoRules()) {
+    if (!matchRule(rule, nodeId)) continue;
+    if (!sqlQuery(`SELECT 1 FROM tmp_rule_match LIMIT 1`).length) continue;
     try {
       const cfg = rule.config ? JSON.parse(rule.config) : {};
       count += ACTIONS[rule.action_type] ? await ACTIONS[rule.action_type](cfg) : 0;

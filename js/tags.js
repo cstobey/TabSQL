@@ -1,7 +1,7 @@
 import { state } from './state.js';
 import { db } from './db-api.js';
 import { escHtml, setStatus } from './helpers.js';
-import { load, loadTags } from './render.js';
+import { load, loadTags, tagChipsHtml } from './render.js';
 
 const tagPickerEl     = document.getElementById('tag-picker');
 const tagPickerListEl = document.getElementById('tag-picker-list');
@@ -51,24 +51,12 @@ export function renderTagPickerList(nodeId, currentTagIds, autoTagIds, isWin) {
       const wasOn = currentTagIds.has(tagId);
       if (wasOn) currentTagIds.delete(tagId); else currentTagIds.add(tagId);
       await db.send('set_node_tags', { nodeId: state.tagPickerNodeId, tagIds: [...currentTagIds] });
-      state.nodeTagsMap[state.tagPickerNodeId] = state.allTags.filter(t => currentTagIds.has(t.id));
-      const nodeEl = treeEl.querySelector(`[data-id="${state.tagPickerNodeId}"]`);
-      if (nodeEl) {
-        let chips = nodeEl.querySelector('.tag-chips');
-        const tags = state.nodeTagsMap[state.tagPickerNodeId] ?? [];
-        if (!chips) {
-          chips = document.createElement('span');
-          chips.className = 'tag-chips';
-          const labelGroup = nodeEl.querySelector('.label-group');
-          if (labelGroup) {
-            labelGroup.appendChild(chips);
-          } else {
-            nodeEl.querySelector('.label').after(chips);
-          }
-        }
-        chips.innerHTML = tags.map(t =>
-          `<span class="tag-chip" style="background:${escHtml(t.color)}">${escHtml(t.name)}</span>`
-        ).join('');
+      const tags = state.allTags.filter(t => currentTagIds.has(t.id));
+      if (state.nodeMap[state.tagPickerNodeId]) state.nodeMap[state.tagPickerNodeId].tags = tags;
+      const labelGroup = treeEl.querySelector(`.node[data-id="${state.tagPickerNodeId}"] .label-group`);
+      if (labelGroup) {
+        labelGroup.querySelector('.tag-chips')?.remove();
+        labelGroup.insertAdjacentHTML('beforeend', tagChipsHtml(tags));
       }
       renderTagPickerList(state.tagPickerNodeId, currentTagIds, autoTagIds, isWin);
     });

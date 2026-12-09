@@ -38,10 +38,14 @@ export function formatDate(d, fmt) {
 }
 
 // SQLite datetime('now') is UTC without a zone suffix
-export function fmtDate(ts) {
+export function parseTs(ts) {
   const d = ts ? new Date(ts.replace(' ', 'T') + 'Z') : null;
-  if (!d || isNaN(d)) return { short: '', full: '' };
-  return { short: formatDate(d, state.dateFormat), full: d.toLocaleString() };
+  return d && !isNaN(d) ? d : null;
+}
+
+export function fmtDate(ts) {
+  const d = parseTs(ts);
+  return d ? formatDate(d, state.dateFormat) : '';
 }
 
 // Nested markdown list of a subtree: url nodes become links, notes trail after an em
@@ -92,9 +96,20 @@ function buildChildIndex(rows) {
   return idx;
 }
 
+// tags arrives as a JSON array string from get_tree/search; parsed once on arrival
 export function setNodes(rows) {
-  state.allNodes   = rows;
-  state.nodeMap    = Object.fromEntries(rows.map(n => [n.id, n]));
+  state.allNodes    = rows;
+  state.nodeMap     = {};
+  state.tabByChrome = new Map();
+  state.winByChrome = new Map();
+  for (const n of rows) {
+    if (typeof n.tags === 'string') n.tags = JSON.parse(n.tags);
+    state.nodeMap[n.id] = n;
+    if (n.is_open && n.chrome_id != null) {
+      if (n.node_type === 'tab') state.tabByChrome.set(n.chrome_id, n);
+      else if (n.node_type === 'win') state.winByChrome.set(n.chrome_id, n);
+    }
+  }
   state.childIndex = buildChildIndex(rows);
 }
 

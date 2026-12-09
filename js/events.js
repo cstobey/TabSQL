@@ -1,8 +1,8 @@
 import { state } from './state.js';
 import { db } from './db-api.js';
-import { escHtml, setStatus, nodeLabel, childrenOf, allDescendantIds, mergeNodes, subtreeMarkdown } from './helpers.js';
+import { escHtml, setStatus, nodeLabel, childrenOf, allDescendantIds, mergeNodes, subtreeMarkdown, parseTs } from './helpers.js';
 import { syncFocusState, applyFocusHighlights } from './focus.js';
-import { load, render } from './render.js';
+import { load, render, noteRowHtml, actionsHtml } from './render.js';
 import { openTagPicker } from './tags.js';
 import { loadCfgTags } from './tags.js';
 import { loadCfgActions } from './actions-cfg.js';
@@ -40,12 +40,10 @@ treeEl.addEventListener('click', e => {
         chrome.tabs.update(n.chrome_id, { active: true });
         chrome.windows.update(tab.windowId, { focused: true });
       }).catch(() => {
-        if (n.url) chrome.tabs.create({ url: n.url });
+        if (n.node_type === 'tab' && n.url) db.openSavedTab(n.id).then(scheduleRefresh).catch(console.error);
       });
     } else if (n?.node_type === 'tab' && !n.is_open && n?.url) {
-      db.preOpenTab(n.id, n.url).catch(() => {}).finally(() => {
-        chrome.tabs.create({ url: n.url });
-      });
+      db.openSavedTab(n.id).then(scheduleRefresh).catch(console.error);
     }
   }
 });
@@ -71,10 +69,20 @@ treeEl.addEventListener('click', async e => {
   if (!n) return;
 
   if (btn.classList.contains('act-edit')) {
-    const noteRow = treeEl.querySelector(`.note-row[data-note-for="${id}"]`);
-    if (!noteRow || noteRow.classList.contains('editing')) return;
+    const nodeEl = btn.closest('.node');
+    let noteRow = treeEl.querySelector(`.note-row[data-note-for="${id}"]`);
+    if (noteRow?.classList.contains('editing')) return;
+    // Note rows exist only for nodes with a note; an empty one is created for editing
+    if (!noteRow) {
+      nodeEl.insertAdjacentHTML('afterend', noteRowHtml(id, +nodeEl.dataset.depth || 0, ''));
+      noteRow = nodeEl.nextElementSibling;
+    }
     const current = state.nodeMap[id]?.note_text || '';
-    noteRow.classList.remove('empty');
+    const finish = text => {
+      if (!text) { noteRow.remove(); return; }
+      noteRow.classList.remove('editing');
+      noteRow.innerHTML = `<span class="note-bar">│</span><span class="note-text">${escHtml(text)}</span>`;
+    };
     noteRow.classList.add('editing');
     noteRow.innerHTML = `<span class="note-bar">│</span>
       <input class="note-input" value="${escHtml(current)}" placeholder="Add a note…">
@@ -87,28 +95,12 @@ treeEl.addEventListener('click', async e => {
       if (e.key === 'Escape') noteRow.querySelector('.note-cancel').click();
     });
     noteRow.querySelector('.note-save').addEventListener('click', async () => {
-      const val = noteRow.querySelector('.note-input').value.trim();
+      const val = inp.value.trim();
       await db.upsertNode({ id, note_text: val || null });
       if (state.nodeMap[id]) state.nodeMap[id].note_text = val || null;
-      noteRow.classList.remove('editing');
-      if (val) {
-        noteRow.classList.remove('empty');
-        noteRow.innerHTML = `<span class="note-bar">│</span><span class="note-text">${escHtml(val)}</span>`;
-      } else {
-        noteRow.classList.add('empty');
-        noteRow.innerHTML = `<span class="note-bar">│</span><span class="note-text"></span>`;
-      }
+      finish(val);
     });
-    noteRow.querySelector('.note-cancel').addEventListener('click', () => {
-      noteRow.classList.remove('editing');
-      if (current) {
-        noteRow.classList.remove('empty');
-        noteRow.innerHTML = `<span class="note-bar">│</span><span class="note-text">${escHtml(current)}</span>`;
-      } else {
-        noteRow.classList.add('empty');
-        noteRow.innerHTML = `<span class="note-bar">│</span><span class="note-text"></span>`;
-      }
-    });
+    noteRow.querySelector('.note-cancel').addEventListener('click', () => finish(current));
     return;
   }
 
@@ -157,6 +149,25 @@ async function deleteSubtree(n) {
   }
   await load();
 }
+
+// ── Hover: shared action toolbar + lazy date tooltip ─────────────────────────
+
+const actionsEl = document.createElement('span');
+actionsEl.className = 'actions';
+
+treeEl.addEventListener('mouseover', e => {
+  const upd = e.target.closest('.upd');
+  if (upd && !upd.title) {
+    const d = parseTs(upd.dataset.ts);
+    if (d) upd.title = `Updated ${d.toLocaleString()}`;
+  }
+  const row = e.target.closest('.node');
+  if (!row || actionsEl.parentNode === row) return;
+  const n = state.nodeMap[+row.dataset.id];
+  if (!n) return;
+  actionsEl.innerHTML = actionsHtml(n);
+  row.appendChild(actionsEl);
+});
 
 // ── Context menu ──────────────────────────────────────────────────────────────
 
@@ -330,20 +341,20 @@ export function scheduleRefresh() {
 
 chrome.tabs.onCreated.addListener(scheduleRefresh);
 chrome.tabs.onRemoved.addListener(scheduleRefresh);
-chrome.tabs.onUpdated.addListener(scheduleRefresh);
+// Loading-status churn (status, audible, discarded…) changes nothing the tree shows
+chrome.tabs.onUpdated.addListener((_id, ch) => {
+  if (ch.url || ch.title || ch.favIconUrl || ch.pinned !== undefined || ch.groupId !== undefined) scheduleRefresh();
+});
 chrome.windows.onCreated.addListener(scheduleRefresh);
 chrome.windows.onRemoved.addListener(scheduleRefresh);
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   for (const chromeId of [...state.focusState.activeTabChromeIds]) {
-    const node = state.allNodes.find(n => n.chrome_id === chromeId);
-    if (node) {
-      let cur = state.nodeMap[node.parent_id];
-      while (cur && cur.node_type !== 'win') cur = state.nodeMap[cur.parent_id];
-      if (cur && cur.chrome_id === windowId) {
-        state.focusState.activeTabChromeIds.delete(chromeId);
-      }
-    }
+    const node = state.tabByChrome.get(chromeId);
+    if (!node) continue;
+    let cur = state.nodeMap[node.parent_id];
+    while (cur && cur.node_type !== 'win') cur = state.nodeMap[cur.parent_id];
+    if (cur?.chrome_id === windowId) state.focusState.activeTabChromeIds.delete(chromeId);
   }
   state.focusState.activeTabChromeIds.add(tabId);
   applyFocusHighlights();

@@ -1,14 +1,15 @@
 // tree.js — entry point; imports all modules then boots
 'use strict';
 
-import { load } from './js/render.js';
+import { load, loadTags } from './js/render.js';
+import { syncFocusState } from './js/focus.js';
 import { loadQuickQueries, loadSqlSchema, runSQL, sqlQuickEl, sqlEditor } from './js/sql-panel.js';
 import { loadTheme, buildColorGrid, loadDateFormat } from './js/config.js';
 import './js/events.js';
 import './js/tags.js';
 import './js/actions-cfg.js';
 
-loadDateFormat().catch(console.error).finally(load);
+Promise.all([loadDateFormat(), syncFocusState(), loadTags()]).catch(console.error).finally(load);
 
 loadQuickQueries().then(() => {
   const first = sqlQuickEl.options[1];

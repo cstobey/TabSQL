@@ -1,7 +1,7 @@
 import {
   ensureDb, persistDb, whileBusy, sqlQuery, sqlRun, sqlInsert, sqlExec,
   extractDomain, bgState, getRecursiveOpenChildren, getWinChromeId,
-  renumberOrderBy, rowsModified, cfgNum, NEXT_ROOT_ORDER,
+  renumberOrderBy, rowsModified, cfgNum, NEXT_ROOT_ORDER, winSubtree, takePendingAdopt,
 } from './bg-db.js';
 import { applyAutoRules } from './bg-rules.js';
 
@@ -31,6 +31,40 @@ function spliceOutDoomed() {
   `);
 }
 
+// Binds Chrome tabs to existing nodes: pairs = [[nodeId, chromeTabId, tabIndex]].
+// Idempotent, so it can run after a create() promise whether or not onTabCreated
+// already grafted via pendingAdopts. Another node holding one of these chrome ids is
+// a stray (onTabCreated inserted it before we could claim the tab): unsaved ones are
+// spliced out, saved ones just closed.
+export function graftTabs(pairs) {
+  if (!pairs.length) return;
+  sqlExec(`DROP TABLE IF EXISTS tmp_open; CREATE TEMP TABLE tmp_open (node_id INTEGER PRIMARY KEY, chrome_id INTEGER, pos INTEGER);`);
+  sqlRun(`INSERT INTO tmp_open VALUES ${pairs.map(() => '(?,?,?)').join(',')}`, pairs.flat());
+  sqlExec(`
+    DROP TABLE IF EXISTS tmp_doomed;
+    CREATE TEMP TABLE tmp_doomed AS
+      SELECT id FROM node
+      WHERE node_type='tab' AND is_saved=0 AND chrome_id IN (SELECT chrome_id FROM tmp_open)
+        AND id NOT IN (SELECT node_id FROM tmp_open);
+  `);
+  const strayParents = sqlQuery(`SELECT DISTINCT parent_id FROM node WHERE id IN (SELECT id FROM tmp_doomed)`)
+    .map(r => r.parent_id);
+  spliceOutDoomed();
+  if (strayParents.length) renumberOrderBy(strayParents);
+  // chrome_id is cleared before reassignment: (node_type, chrome_id) is unique and the
+  // events may have bound the same tabs to these nodes in a different order.
+  sqlExec(`
+    UPDATE node SET chrome_id=NULL, is_open=0
+      WHERE node_type='tab' AND (chrome_id IN (SELECT chrome_id FROM tmp_open) OR id IN (SELECT node_id FROM tmp_open));
+    UPDATE node SET
+        chrome_id = (SELECT chrome_id FROM tmp_open o WHERE o.node_id = node.id),
+        position  = (SELECT pos       FROM tmp_open o WHERE o.node_id = node.id),
+        is_open=1
+      WHERE id IN (SELECT node_id FROM tmp_open);
+    DROP TABLE tmp_open;
+  `);
+}
+
 async function syncWindowPositions(winChromeId) {
   const tabs = await chrome.tabs.query({ windowId: winChromeId }).catch(() => []);
   if (!tabs.length) return;
@@ -41,6 +75,25 @@ async function syncWindowPositions(winChromeId) {
     WHERE node_type='tab' AND is_open=1 AND chrome_id IN (SELECT chrome_id FROM tmp_pos);
     DROP TABLE tmp_pos;
   `);
+}
+
+// Fire-and-forget position refresh: an event burst (bulk close, multi-tab move)
+// collapses to one tabs.query per window instead of one per event.
+const posPending = new Set();
+let posTimer = null;
+function queueWindowPositions(winChromeId) {
+  if (winChromeId == null) return;
+  posPending.add(winChromeId);
+  posTimer ??= setTimeout(() => {
+    posTimer = null;
+    const ids = [...posPending];
+    posPending.clear();
+    whileBusy(async () => {
+      await ensureDb();
+      for (const w of ids) await syncWindowPositions(w);
+      persistDb();
+    }).catch(e => console.error('syncWindowPositions:', e));
+  }, 50);
 }
 
 // ── Cascade helper (TabSQL-initiated moves follow the tree: descendants come along) ──
@@ -470,14 +523,15 @@ async function closeWindowNode(winNodeId) {
   const live = (await chrome.tabs.query({}).catch(() => []))
     .map(t => Math.trunc(+t.id)).filter(Number.isFinite).join(',') || '-1';
   const notLive = `(node_type != 'tab' OR chrome_id IS NULL OR chrome_id NOT IN (${live}))`;
+  sqlExec(`DROP TABLE IF EXISTS tmp_sub; CREATE TEMP TABLE tmp_sub AS ${winSubtree(id)};`);
   const keep = sqlQuery(
-    `SELECT 1 FROM node_tree WHERE (win_node_id=? OR id=?) AND (is_saved=1 OR node_type='textnote') LIMIT 1`,
-    [id, id]
+    `SELECT 1 FROM node WHERE (id IN (SELECT id FROM tmp_sub) OR id=?) AND (is_saved=1 OR node_type='textnote') LIMIT 1`,
+    [id]
   ).length > 0;
   sqlExec(`
     DROP TABLE IF EXISTS tmp_doomed;
     CREATE TEMP TABLE tmp_doomed AS
-      SELECT id FROM node_tree WHERE win_node_id=${id} AND ${notLive}
+      SELECT id FROM node WHERE id IN (SELECT id FROM tmp_sub) AND ${notLive}
         ${keep ? `AND is_saved=0 AND node_type IN ('tab','group')` : `UNION SELECT ${id}`};
   `);
   spliceOutDoomed();
@@ -485,19 +539,23 @@ async function closeWindowNode(winNodeId) {
     sqlExec(`
       UPDATE node SET is_open=0, chrome_id=NULL
         WHERE is_open=1 AND ${notLive}
-          AND (id=${id} OR id IN (SELECT id FROM node_tree WHERE win_node_id=${id}));
+          AND (id=${id} OR id IN (SELECT id FROM tmp_sub));
       UPDATE node SET is_saved=1 WHERE id=${id};
     `);
   }
+  sqlExec(`DROP TABLE tmp_sub`);
 }
 
 // ── Badge ─────────────────────────────────────────────────────────────────────
 
+chrome.action.setBadgeBackgroundColor({ color: '#7c9ef8' });
+let badgeCount = null;
+
 export async function updateBadge() {
   await ensureDb();
-  const rows = sqlQuery(`SELECT COUNT(*) c FROM node WHERE node_type='tab' AND is_open=1`);
-  const count = rows[0]?.c ?? 0;
-  chrome.action.setBadgeBackgroundColor({ color: '#7c9ef8' });
+  const count = sqlQuery(`SELECT COUNT(*) c FROM node WHERE node_type='tab' AND is_open=1`)[0]?.c ?? 0;
+  if (count === badgeCount) return;
+  badgeCount = count;
   chrome.action.setBadgeText({ text: count > 0 ? String(count) : '' });
 }
 
@@ -545,9 +603,10 @@ async function onWindowRemoved(winId) {
 // ── Tab events ────────────────────────────────────────────────────────────────
 
 // Three adoption paths run before a plain insert:
-//   adoptedTabIds  — bulk reopen already bound the node, nothing to do
-//   pendingAdopt   — tree.js asked to reopen a specific saved node; graft the chrome
-//                    identity onto it in place (parent, order and is_saved untouched)
+//   adoptedTabIds  — a reopen handler already bound the node (graftTabs), nothing to do
+//   pendingAdopts  — a reopen handler registered this URL for a node before create();
+//                    graft the chrome identity onto it in place (parent, order and
+//                    is_saved untouched). Covers events that beat the create() promise.
 //   silent adopt   — a recently saved, closed tab with the same URL under this same
 //                    window: Ctrl+Shift+T style restores re-attach instead of duplicating
 // New nodes parent to their opener tab, else their group, else the parent of the
@@ -557,22 +616,25 @@ async function onTabCreated(tab) {
 
   if (bgState.adoptedTabIds.has(tab.id)) {
     bgState.adoptedTabIds.delete(tab.id);
+    queueWindowPositions(tab.windowId);
     return;
   }
 
   const url = tab.pendingUrl || tab.url || '';
   const winNodeId = nodeDbId(tab.windowId, 'win');
 
-  if (bgState.pendingAdopt && (Date.now() - bgState.pendingAdopt.ts < 5000)) {
-    const { nodeId } = bgState.pendingAdopt;
-    bgState.pendingAdopt = null;
+  const pending = takePendingAdopt(url);
+  if (pending) {
+    const { nodeId } = pending;
     sqlRun(
       `UPDATE node SET chrome_id=?, is_open=1, title=COALESCE(NULLIF(?,''), title), url=COALESCE(NULLIF(?,''), url),
               domain=COALESCE(?, domain), favicon_url=COALESCE(NULLIF(?,''), favicon_url),
               position=? WHERE id=?`,
       [tab.id, tab.title ?? '', url, extractDomain(url), tab.favIconUrl ?? '', tab.index ?? 0, nodeId]
     );
+    queueWindowPositions(tab.windowId);
     await persistDb();
+    await updateBadge();
     return;
   }
 
@@ -580,8 +642,8 @@ async function onTabCreated(tab) {
     const hours = cfgNum('adopt_candidate_hours', 24);
     sqlRun(
       `UPDATE node SET chrome_id=:cid, is_open=1, position=:pos
-       WHERE id =(SELECT id FROM node_tree
-                   WHERE win_node_id=:win AND node_type='tab' AND is_open=0 AND is_saved=1 AND url=:url
+       WHERE id =(SELECT id FROM node
+                   WHERE id IN (${winSubtree(':win')}) AND node_type='tab' AND is_open=0 AND is_saved=1 AND url=:url
                      AND updated_at >= datetime('now', :cut)
                    ORDER BY updated_at DESC LIMIT 1)`,
       { ':cid': tab.id, ':pos': tab.index ?? 0, ':win': winNodeId, ':url': url, ':cut': `-${hours} hours` }
@@ -635,7 +697,7 @@ async function onTabCreated(tab) {
     }
   }
   await applyAutoRules(newTabId);
-  await syncWindowPositions(tab.windowId);
+  queueWindowPositions(tab.windowId);
   await persistDb();
   await updateBadge();
 }
@@ -660,7 +722,7 @@ async function onTabRemoved(tabId, info) {
 
   if (!info?.isWindowClosing) {
     const winChromeId = getWinChromeId(row.parent_id);
-    if (winChromeId) await syncWindowPositions(winChromeId);
+    queueWindowPositions(winChromeId);
   }
   renumberOrderBy([row.parent_id]);
   await persistDb();
@@ -675,7 +737,7 @@ async function onTabMoved(tabId, moveInfo) {
   }
   if (bgState.movingTabIds.has(tabId)) {
     bgState.movingTabIds.delete(tabId);
-    await syncWindowPositions(moveInfo.windowId);
+    queueWindowPositions(moveInfo.windowId);
   } else {
     await chromeReparentTab(tabId);
   }
@@ -686,16 +748,14 @@ async function onTabMoved(tabId, moveInfo) {
 // the old window's positions and must NOT consume the movingTabIds sentinel — the
 // attach that follows needs it to tell our own cascades from user-initiated drags.
 async function onTabDetached(_tabId, info) {
-  await ensureDb();
-  await syncWindowPositions(info.oldWindowId);
-  await persistDb();
+  queueWindowPositions(info.oldWindowId);
 }
 
 async function onTabAttached(tabId, info) {
   await ensureDb();
   if (bgState.movingTabIds.has(tabId)) {
     bgState.movingTabIds.delete(tabId);
-    await syncWindowPositions(info.newWindowId);
+    queueWindowPositions(info.newWindowId);
   } else {
     await chromeReparentTab(tabId);
   }

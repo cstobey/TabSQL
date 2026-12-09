@@ -2,18 +2,39 @@ import {
   ensureDb, persistDb, flushDb, whileBusy, sqlQuery, sqlRun, sqlInsert, sqlExec, inTransaction,
   extractDomain, buildSearchWhere, DEFAULT_QUICK_QUERIES, bgState,
   getWinChromeId, getRecursiveOpenChildren, renumberOrderBy, rowsModified, NEXT_ROOT_ORDER,
+  winSubtree, dropPendingAdopts,
 } from './js/bg-db.js';
-import { executeActionRule, chromeMoveIntoWin } from './js/bg-rules.js';
-import { initialize, resync, dedupeWindows, cascadeChildrenToChrome } from './js/bg-sync.js';
+import { executeActionRule, chromeMoveIntoWin, invalidateAutoRules } from './js/bg-rules.js';
+import { initialize, resync, dedupeWindows, cascadeChildrenToChrome, graftTabs, updateBadge } from './js/bg-sync.js';
 import './js/bg-popup.js';
 
 const LEAF_TABS = `node_type='tab' AND url != '' AND id NOT IN (SELECT DISTINCT parent_id FROM node WHERE parent_id IS NOT NULL)`;
 
 // Sidebar row shape. The sidebar only holds expanded subtrees, so child_count drives
 // toggles/badges for unloaded kids and is_dup is computed over the whole table.
-const TREE_COLS = `n.*,
+const TREE_COLS = `n.id, n.parent_id, n.node_type, n.is_collapsed, n.is_open, n.is_saved, n.is_pinned,
+  n.order_by, n.chrome_id, n.title, n.url, n.favicon_url, n.note_text, n.relicons, n.updated_at,
   (SELECT COUNT(*) FROM node c WHERE c.parent_id = n.id) AS child_count,
-  n.url IN (SELECT url FROM node WHERE url IS NOT NULL GROUP BY url HAVING COUNT(*) > 1) AS is_dup`;
+  EXISTS (SELECT 1 FROM node d WHERE d.url = n.url AND d.id != n.id) AS is_dup,
+  (SELECT json_group_array(json_object('id', t.id, 'name', t.name, 'color', t.color))
+     FROM node_tag nt JOIN tag t ON t.id = nt.tag_id WHERE nt.node_id = n.id) AS tags`;
+
+// Tab index a node would occupy in its window: right after the open tab that precedes
+// it in DFS tree order, else first.
+function tabIndexFor(winId, nodeId) {
+  return sqlQuery(`
+    WITH RECURSIVE d(id, node_type, is_open, chrome_id, position, path) AS (
+      SELECT id, node_type, is_open, chrome_id, position, printf('%08d', order_by) FROM node WHERE parent_id=:win
+      UNION ALL
+      SELECT n.id, n.node_type, n.is_open, n.chrome_id, n.position, d.path || '/' || printf('%08d', n.order_by)
+      FROM node n JOIN d ON n.parent_id = d.id
+    )
+    SELECT COALESCE((
+      SELECT position + 1 FROM d
+      WHERE node_type='tab' AND is_open=1 AND chrome_id IS NOT NULL AND path < (SELECT path FROM d WHERE id=:id)
+      ORDER BY path DESC LIMIT 1), 0) AS idx`,
+    { ':win': winId, ':id': nodeId })[0].idx;
+}
 
 // ---------------------------------------------------------------------------
 // Message handler
@@ -130,7 +151,7 @@ async function handleMessage(cmd, payload) {
     case 'bulk_exec': {
       const sql = payload.sql;
       const rows = sqlQuery(sql);
-      if (!/^\s*SELECT/i.test(sql)) await persistDb();
+      if (!/^\s*SELECT/i.test(sql)) { invalidateAutoRules(); await persistDb(); }
       return { ok: true, rows };
     }
 
@@ -151,14 +172,52 @@ async function handleMessage(cmd, payload) {
       return { ok: true, matchedCount, visibleIds: rows.map(r => r.id), rows };
     }
 
-    case 'pre_open_tab':
-      bgState.pendingAdopt = { nodeId: payload.nodeId, url: payload.url, ts: Date.now() };
+    // Reopens a closed tab node where the tree has it: inside its window at the index
+    // its tree position implies, reopening that (closed) window around it if needed —
+    // the window's other saved tabs stay closed. The new Chrome tab binds to the
+    // existing node, so no duplicate appears in whatever window had focus.
+    case 'open_saved_tab': {
+      const id = Math.trunc(+payload.nodeId);
+      const node = sqlQuery(`SELECT url FROM node WHERE id=? AND node_type='tab'`, [id])[0];
+      if (!node?.url) return { ok: true };
+      const win = sqlQuery(`
+        WITH RECURSIVE anc(id, parent_id, node_type, is_open, chrome_id) AS (
+          SELECT id, parent_id, node_type, is_open, chrome_id FROM node WHERE id = (SELECT parent_id FROM node WHERE id=?)
+          UNION ALL
+          SELECT n.id, n.parent_id, n.node_type, n.is_open, n.chrome_id FROM node n JOIN anc ON n.id = anc.parent_id
+          WHERE anc.node_type != 'win'
+        ) SELECT id, is_open, chrome_id FROM anc WHERE node_type='win'`, [id])[0];
+      bgState.pendingAdopts.push({ nodeId: id, url: node.url, ts: Date.now() });
+      let tab;
+      try {
+        if (win?.is_open && win.chrome_id) {
+          tab = await chrome.tabs.create({ windowId: win.chrome_id, url: node.url, index: tabIndexFor(win.id, id) });
+          chrome.windows.update(win.chrome_id, { focused: true }).catch(() => {});
+        } else if (win) {
+          bgState.pendingWinAdopt = { nodeId: win.id, ts: Date.now() };
+          const w = await chrome.windows.create({ url: node.url, focused: true });
+          tab = w.tabs?.[0];
+          sqlRun(
+            `UPDATE node SET is_open=1, chrome_id=?, relicons=?, win_rect=? WHERE id=?`,
+            [w.id, w.type ?? 'normal', `${w.left}_${w.top}_${w.width}_${w.height}`, win.id]
+          );
+        } else {
+          tab = await chrome.tabs.create({ url: node.url });
+        }
+      } finally { dropPendingAdopts([id]); }
+      if (tab) {
+        bgState.adoptedTabIds.add(tab.id);
+        graftTabs([[id, tab.id, tab.index ?? 0]]);
+      }
+      await persistDb();
+      await updateBadge();
       return { ok: true };
+    }
 
     // Reopens every saved descendant tab (DFS tree order) in a new window and grafts
     // the new chrome ids onto the existing nodes. pendingWinAdopt stops onWindowCreated
-    // from inserting a duplicate win node; the conflict-clearing UPDATE undoes any
-    // silent per-tab adoption that raced us. is_saved stays 1 throughout (sticky).
+    // from inserting a duplicate win node; pendingAdopts + graftTabs cover tab events
+    // that arrive before create() resolves. is_saved stays 1 throughout (sticky).
     case 'open_saved_window': {
       const wid = Math.trunc(+payload.winNodeId);
       const savedTabs = sqlQuery(`
@@ -172,30 +231,16 @@ async function handleMessage(cmd, payload) {
       `, [wid]);
       if (!savedTabs.length) return { ok: true };
       bgState.pendingWinAdopt = { nodeId: wid, ts: Date.now() };
-      const newWin = await chrome.windows.create({ url: savedTabs.map(t => t.url) });
+      bgState.pendingAdopts.push(...savedTabs.map(t => ({ nodeId: t.id, url: t.url, ts: Date.now() })));
+      let newWin;
+      try { newWin = await chrome.windows.create({ url: savedTabs.map(t => t.url) }); }
+      finally { dropPendingAdopts(savedTabs.map(t => t.id)); }
       const chromeTabs = newWin.tabs ?? [];
       chromeTabs.forEach(t => bgState.adoptedTabIds.add(t.id));
-      const n = Math.min(savedTabs.length, chromeTabs.length);
-      if (n) {
-        sqlExec(`DROP TABLE IF EXISTS tmp_open; CREATE TEMP TABLE tmp_open (node_id INTEGER PRIMARY KEY, chrome_id INTEGER, pos INTEGER);`);
-        sqlRun(
-          `INSERT INTO tmp_open VALUES ${Array.from({ length: n }, () => '(?,?,?)').join(',')}`,
-          Array.from({ length: n }).flatMap((_, i) => [savedTabs[i].id, chromeTabs[i].id, i])
-        );
-        sqlExec(`
-          UPDATE node SET chrome_id=NULL, is_open=0
-            WHERE node_type='tab' AND chrome_id IN (SELECT chrome_id FROM tmp_open)
-              AND id NOT IN (SELECT node_id FROM tmp_open);
-          UPDATE node SET
-              chrome_id = (SELECT chrome_id FROM tmp_open o WHERE o.node_id = node.id),
-              position  = (SELECT pos       FROM tmp_open o WHERE o.node_id = node.id),
-              is_open=1
-            WHERE id IN (SELECT node_id FROM tmp_open);
-          DROP TABLE tmp_open;
-        `);
-      }
+      graftTabs(savedTabs.slice(0, chromeTabs.length).map((t, i) => [t.id, chromeTabs[i].id, i]));
       sqlRun(`UPDATE node SET is_open=1, chrome_id=? WHERE id=?`, [newWin.id, wid]);
       await persistDb();
+      await updateBadge();
       return { ok: true };
     }
 
@@ -204,7 +249,7 @@ async function handleMessage(cmd, payload) {
       sqlExec(`
         UPDATE node SET is_saved=1
         WHERE is_saved=0
-          AND (id=${wid} OR id IN (SELECT id FROM node_tree WHERE win_node_id=${wid} AND node_type='tab'));
+          AND (id=${wid} OR (node_type='tab' AND id IN (${winSubtree(wid)})));
       `);
       await persistDb();
       const winRow = sqlQuery(`SELECT chrome_id FROM node WHERE id=? AND is_open=1`, [wid])[0];
@@ -248,6 +293,7 @@ async function handleMessage(cmd, payload) {
 
     case 'exec_raw': {
       inTransaction(() => sqlExec(payload.sql));
+      invalidateAutoRules();
       await persistDb();
       return { ok: true };
     }
@@ -374,6 +420,7 @@ async function handleMessage(cmd, payload) {
 
     case 'save_action_rule': {
       const { id: aid, name: aname, action_type, condition_type, condition, config, is_auto, position: apos } = payload;
+      invalidateAutoRules();
       if (aid) {
         sqlRun(
           `UPDATE action_rule SET name=?, action_type=?, condition_type=?, condition=?, config=?, is_auto=? WHERE id=?`,
@@ -392,6 +439,7 @@ async function handleMessage(cmd, payload) {
     }
 
     case 'delete_action_rule':
+      invalidateAutoRules();
       sqlRun(`DELETE FROM action_rule WHERE id=?`, [payload.id]);
       await persistDb();
       return { ok: true };
@@ -450,29 +498,20 @@ async function handleMessage(cmd, payload) {
         pairs.push([saved[0].id, newWin.tabs[0].id]);
         rest = saved.slice(1);
       }
-      for (const t of rest) {
-        const nt = await chrome.tabs.create({ windowId: newWin.id, url: t.url, active: false });
-        bgState.adoptedTabIds.add(nt.id);
-        pairs.push([t.id, nt.id]);
-      }
+      bgState.pendingAdopts.push(...rest.map(t => ({ nodeId: t.id, url: t.url, ts: Date.now() })));
+      try {
+        for (const t of rest) {
+          const nt = await chrome.tabs.create({ windowId: newWin.id, url: t.url, active: false });
+          bgState.adoptedTabIds.add(nt.id);
+          pairs.push([t.id, nt.id]);
+        }
+      } finally { dropPendingAdopts(rest.map(t => t.id)); }
 
-      sqlExec(`DROP TABLE IF EXISTS tmp_open; CREATE TEMP TABLE tmp_open (node_id INTEGER PRIMARY KEY, chrome_id INTEGER, pos INTEGER);`);
+      graftTabs(pairs.map((p, i) => [p[0], p[1], i]));
       sqlRun(
-        `INSERT INTO tmp_open VALUES ${pairs.map(() => '(?,?,?)').join(',')}`,
-        pairs.flatMap((p, i) => [p[0], p[1], i])
+        `UPDATE node SET parent_id=?, order_by=position WHERE id IN (${pairs.map(() => '?').join(',')})`,
+        [Math.trunc(+winNodeId), ...pairs.map(p => p[0])]
       );
-      sqlExec(`
-        UPDATE node SET chrome_id=NULL, is_open=0
-          WHERE node_type='tab' AND chrome_id IN (SELECT chrome_id FROM tmp_open)
-            AND id NOT IN (SELECT node_id FROM tmp_open);
-        UPDATE node SET
-            chrome_id = (SELECT chrome_id FROM tmp_open o WHERE o.node_id = node.id),
-            position  = (SELECT pos       FROM tmp_open o WHERE o.node_id = node.id),
-            order_by  = (SELECT pos       FROM tmp_open o WHERE o.node_id = node.id),
-            parent_id = ${Math.trunc(+winNodeId)}, is_open=1
-          WHERE id IN (SELECT node_id FROM tmp_open);
-        DROP TABLE tmp_open;
-      `);
       await persistDb();
       return { ok: true, moved: tabs.length };
     }
@@ -588,6 +627,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
+
+// The sidebar pings over this port; each message resets the idle timer, so an open
+// sidebar never pays a service-worker cold start (WASM load + DB deserialize).
+chrome.runtime.onConnect.addListener(port => {
+  if (port.name === 'keepalive') port.onMessage.addListener(() => {});
+});
 
 whileBusy(initialize).catch(e => console.error('TabSQL boot error:', e));
 

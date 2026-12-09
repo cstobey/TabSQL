@@ -15,11 +15,25 @@ export const DEFAULT_QUICK_QUERIES = [
 
 // Shared mutable state accessed by both bg-db.js internals and bg-sync.js / background.js
 export const bgState = {
-  pendingAdopt:   null,
+  pendingAdopts:  [],        // [{ nodeId, url, ts }] — next onTabCreated with that url binds to nodeId (5s TTL)
   pendingWinAdopt: null,     // { nodeId, ts } — next onWindowCreated adopts this node
   adoptedTabIds:  new Set(),
   movingTabIds:   new Map(), // chromeTabId → timestamp; 5s TTL prevents cascade re-entry
 };
+
+const ADOPT_TTL_MS = 5000;
+
+export function takePendingAdopt(url) {
+  const now = Date.now();
+  bgState.pendingAdopts = bgState.pendingAdopts.filter(p => now - p.ts < ADOPT_TTL_MS);
+  const i = url ? bgState.pendingAdopts.findIndex(p => p.url === url) : -1;
+  return i < 0 ? null : bgState.pendingAdopts.splice(i, 1)[0];
+}
+
+export function dropPendingAdopts(nodeIds) {
+  const ids = new Set(nodeIds);
+  bgState.pendingAdopts = bgState.pendingAdopts.filter(p => !ids.has(p.nodeId));
+}
 
 let SQL     = null;
 let db      = null;
@@ -60,7 +74,8 @@ async function _initDb() {
   db = new SQL.Database(bytes);
   applySchema();
   if (legacy) {
-    await idbTx('readwrite', s => s.put(db.export(), IDB_KEY));
+    const bytes = exportDb();
+    await idbTx('readwrite', s => s.put(bytes, IDB_KEY));
     await chrome.storage.local.remove(LEGACY_KEY);
   }
 }
@@ -96,25 +111,55 @@ export function flushDb() {
   flushPending = false;
   if (!dirty || !db) return;
   dirty = false;
-  idbTx('readwrite', s => s.put(db.export(), IDB_KEY)).catch(e => {
+  // Export now, synchronously: inside idbTx it would run after an await, when a new
+  // handler may already be holding TEMP tables.
+  const bytes = exportDb();
+  idbTx('readwrite', s => s.put(bytes, IDB_KEY)).catch(e => {
     dirty = true;
     console.error('persistDb:', e);
   });
 }
 
+// LRU of prepared statements, emptied by exportDb.
+const STMT_CACHE_MAX = 64;
+const stmtCache = new Map();
+
+function prepared(sql) {
+  let stmt = stmtCache.get(sql);
+  if (stmt) {
+    stmtCache.delete(sql);
+  } else {
+    stmt = db.prepare(sql);
+    if (stmtCache.size >= STMT_CACHE_MAX) {
+      const [oldSql, old] = stmtCache.entries().next().value;
+      stmtCache.delete(oldSql);
+      old.free();
+    }
+  }
+  stmtCache.set(sql, stmt);
+  return stmt;
+}
+
+// sql.js export() frees every prepared statement, so the cache must forget them first
+function exportDb() {
+  for (const s of stmtCache.values()) s.free();
+  stmtCache.clear();
+  return db.export();
+}
+
 export function sqlQuery(sql, params = []) {
-  const stmt = db.prepare(sql);
-  stmt.bind(params);
-  const rows = [];
-  while (stmt.step()) rows.push(stmt.getAsObject());
-  stmt.free();
-  return rows;
+  const stmt = prepared(sql);
+  try {
+    stmt.bind(params);
+    const rows = [];
+    while (stmt.step()) rows.push(stmt.getAsObject());
+    return rows;
+  } finally { stmt.reset(); }
 }
 
 export function sqlRun(sql, params = []) {
-  const stmt = db.prepare(sql);
-  stmt.run(params);
-  stmt.free();
+  const stmt = prepared(sql);
+  try { stmt.run(params); } finally { stmt.reset(); }
 }
 
 export function sqlInsert(sql, params = []) {
@@ -193,8 +238,6 @@ function applySchema() {
       created_at     TEXT    NOT NULL DEFAULT (datetime('now')),
       updated_at     TEXT    NOT NULL DEFAULT (datetime('now'))
     );
-    CREATE INDEX IF NOT EXISTS idx_parent ON node (parent_id, position);
-    CREATE INDEX IF NOT EXISTS idx_chrome ON node (chrome_id);
     CREATE INDEX IF NOT EXISTS idx_type   ON node (node_type);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_chrome_type_uniq ON node (node_type, chrome_id) WHERE chrome_id IS NOT NULL;
     DROP VIEW IF EXISTS tab_flat;
@@ -275,6 +318,15 @@ function applySchema() {
     db.exec(`UPDATE node SET order_by = position`);
   } catch {}
 
+  // chrome_id lookups always filter node_type too, so idx_chrome_type_uniq covers them
+  db.exec(`
+    DROP INDEX IF EXISTS idx_parent;
+    DROP INDEX IF EXISTS idx_chrome;
+    CREATE INDEX IF NOT EXISTS idx_parent_order ON node (parent_id, order_by);
+    CREATE INDEX IF NOT EXISTS idx_url          ON node (url);
+    CREATE INDEX IF NOT EXISTS idx_node_tag_tag ON node_tag (tag_id);
+  `);
+
   // Migration: the former single 'session' root is gone; its children become roots
   db.exec(`
     UPDATE node SET parent_id=NULL WHERE parent_id IN (SELECT id FROM node WHERE node_type='session');
@@ -337,6 +389,15 @@ export function renumberOrderBy(parentIds = null) {
     DROP TABLE tmp_ord;
   `);
 }
+
+// Ids of everything under a win node, not descending into nested wins — the set
+// node_tree gives for win_node_id = idExpr, without recursing the whole tree.
+export const winSubtree = idExpr => `
+  WITH RECURSIVE ws(id, node_type) AS (
+    SELECT id, node_type FROM node WHERE parent_id = ${idExpr}
+    UNION ALL
+    SELECT n.id, n.node_type FROM node n JOIN ws ON n.parent_id = ws.id WHERE ws.node_type != 'win'
+  ) SELECT id FROM ws`;
 
 // Returns [{id, chrome_id}] for all open, chrome-tracked descendants in DFS tree order
 export function getRecursiveOpenChildren(nodeId) {

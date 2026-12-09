@@ -14,6 +14,13 @@ export const db = {
   deleteNode(id)                    { return this.send('delete_node', { id }); },
   moveNode(id, parent_id, order_by) { return this.send('move_node', { id, parent_id, order_by }); },
   upsertNode(node)                  { return this.send('upsert_node', { node }); },
-  preOpenTab(nodeId, url)           { return this.send('pre_open_tab', { nodeId, url }); },
+  openSavedTab(nodeId)              { return this.send('open_saved_tab', { nodeId }); },
   resync(dedupe = false)            { return this.send('resync', { dedupe }); },
 };
+
+// Pings keep the service worker alive while the sidebar is open (see background.js).
+(function keepAlive() {
+  const port  = chrome.runtime.connect({ name: 'keepalive' });
+  const timer = setInterval(() => port.postMessage(0), 20000);
+  port.onDisconnect.addListener(() => { clearInterval(timer); setTimeout(keepAlive, 1000); });
+})();
