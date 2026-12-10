@@ -1,6 +1,6 @@
 import {
   sqlQuery, sqlRun, sqlExec, sqlInsert, rowsModified,
-  buildSearchWhere, renumberOrderBy, bgState, NEXT_ROOT_ORDER,
+  buildSearchWhere, renumberOrderBy, bgState, NEXT_ROOT_ORDER, winSubtree, winRect, winBounds,
 } from './bg-db.js';
 
 // Fills TEMP TABLE tmp_rule_match(id) with node ids matching the rule condition.
@@ -45,28 +45,65 @@ async function resolveTargetWin(cfg) {
   );
 }
 
-// Chrome-moves open tabs (chrome ids, in order) into the win node's window. A closed
-// win node is reopened around the first tab via windows.create({tabId}) — its own
-// saved children stay closed. The win node is bound before onWindowCreated runs
-// (it queues behind this handler), so no duplicate win row appears.
+// Open tab chrome ids under a win node in DFS tree order, not descending into nested wins.
+async function treeTabOrder(winId) {
+  return (await sqlQuery(`
+    WITH RECURSIVE d(id, node_type, is_open, chrome_id, path) AS (
+      SELECT id, node_type, is_open, chrome_id, printf('%08d', order_by) FROM node WHERE parent_id=?
+      UNION ALL
+      SELECT n.id, n.node_type, n.is_open, n.chrome_id, d.path || '/' || printf('%08d', n.order_by)
+      FROM node n JOIN d ON n.parent_id = d.id WHERE d.node_type != 'win'
+    ) SELECT chrome_id FROM d WHERE node_type='tab' AND is_open=1 AND chrome_id IS NOT NULL ORDER BY path`,
+    [winId])).map(r => r.chrome_id);
+}
+
+// Chrome-moves open tabs into the win node's window so the tab strip follows the
+// tree: in DFS order, each lands right after the nearest preceding tree tab already
+// in the window. A closed win node is reopened around the first tab via
+// windows.create({tabId}) — its own saved children stay closed. The win node is bound
+// before onWindowCreated runs (it queues behind this handler), so no duplicate win
+// row appears. Exactly one move per tab: movingTabIds is single-use, so a second
+// move's echo would be taken for a user drag and reparent the node.
 export async function chromeMoveIntoWin(winId, tabChromeIds) {
   if (!tabChromeIds.length) return;
+  const order = await treeTabOrder(winId);
+  const rank = new Map(order.map((cid, i) => [cid, i]));
+  const ids = [...tabChromeIds].sort((a, b) => (rank.get(a) ?? order.length) - (rank.get(b) ?? order.length));
   let winChromeId = (await sqlQuery(`SELECT chrome_id FROM node WHERE id=? AND is_open=1`, [winId]))[0]?.chrome_id;
-  let rest = tabChromeIds;
+  let rest = ids;
   if (!winChromeId) {
-    const [first, ...others] = tabChromeIds;
+    const [first, ...others] = ids;
     rest = others;
     bgState.movingTabIds.set(first, Date.now());
-    const win = await chrome.windows.create({ tabId: first });
+    const win = await chrome.windows.create({ tabId: first, ...await winBounds(winId) });
     winChromeId = win.id;
     await sqlRun(
-      `UPDATE node SET is_open=1, chrome_id=?, relicons=?, win_rect=? WHERE id=?`,
-      [win.id, win.type ?? 'normal', `${win.left}_${win.top}_${win.width}_${win.height}`, winId]
+      `UPDATE node SET is_open=1, chrome_id=?, relicons=?, win_rect=COALESCE(?, win_rect) WHERE id=?`,
+      [win.id, win.type ?? 'normal', winRect(win), winId]
     );
   }
+  // cur mirrors the window's physical strip; Chrome's move is remove-then-insert, and
+  // the returned index (pinned-tab clamping) is written back so later targets stay right.
+  const cur = (await chrome.tabs.query({ windowId: winChromeId }).catch(() => [])).map(t => t.id);
+  const pending = new Set(rest);
+  const placed = id => cur.includes(id) && !pending.has(id);
   for (const cid of rest) {
+    const at = cur.indexOf(cid);
+    if (at >= 0) cur.splice(at, 1);
+    const k = rank.get(cid);
+    let pred = null;
+    if (k != null) for (let i = k - 1; i >= 0 && pred == null; i--) if (placed(order[i])) pred = order[i];
+    const index = k == null ? cur.length : pred == null ? 0 : cur.indexOf(pred) + 1;
+    pending.delete(cid);
+    if (at === index) { cur.splice(at, 0, cid); continue; }  // no move → no echo to absorb
     bgState.movingTabIds.set(cid, Date.now());
-    try { await chrome.tabs.move(cid, { windowId: winChromeId, index: -1 }); } catch {}
+    try {
+      const t = await chrome.tabs.move(cid, { windowId: winChromeId, index });
+      cur.splice(t.index ?? index, 0, cid);
+    } catch {
+      bgState.movingTabIds.delete(cid);
+      if (at >= 0) cur.splice(at, 0, cid);
+    }
   }
 }
 
@@ -122,6 +159,9 @@ const ACTIONS = {
   // target's existing children. If any moved tab is open and the target window is
   // closed, the window is reopened around the first such tab — without opening the
   // window's own saved children — and the rest are chrome-moved into it.
+  // A matched tab whose url already has a saved, closed node in the target window folds
+  // into that node instead of becoming a duplicate: the existing node keeps its place,
+  // id and created_at, and takes over the Chrome tab, tags and (if it has none) the note.
   async move(cfg) {
     const winId = await resolveTargetWin(cfg);
     if (winId == null) return 0;
@@ -135,12 +175,50 @@ const ACTIONS = {
       FROM node n JOIN tmp_rule_match m ON m.id = n.id ORDER BY n.order_by, n.id`);
     if (!moved.length) return 0;
 
+    // (url, rank) pairing so each node on either side is used at most once
+    await sqlExec(`
+      DROP TABLE IF EXISTS tmp_merge;
+      CREATE TEMP TABLE tmp_merge AS
+        WITH m AS (
+          SELECT n.*, ROW_NUMBER() OVER (PARTITION BY n.url ORDER BY n.order_by, n.id) rk
+          FROM node n JOIN tmp_rule_match r ON r.id = n.id WHERE n.url != ''
+        ), s AS (
+          SELECT id, url, ROW_NUMBER() OVER (PARTITION BY url ORDER BY updated_at DESC, id) rk
+          FROM node
+          WHERE id IN (${winSubtree(Math.trunc(+winId))}) AND node_type='tab' AND is_open=0 AND is_saved=1
+            AND id NOT IN (SELECT id FROM tmp_rule_match)
+        )
+        SELECT m.id from_id, s.id into_id, m.chrome_id, m.is_open, m.position, m.is_pinned,
+               NULLIF(m.title, '') title, NULLIF(m.favicon_url, '') favicon_url, m.note_text
+        FROM m JOIN s ON s.url = m.url AND s.rk = m.rk;
+    `);
+
     do {
       await sqlRun(`
         UPDATE node SET parent_id = (SELECT p.parent_id FROM node p WHERE p.id = node.parent_id)
         WHERE parent_id IN (SELECT id FROM tmp_rule_match)
           AND id NOT IN (SELECT id FROM tmp_rule_match)`);
     } while (await rowsModified());
+
+    // From-nodes release chrome_id before the graft: (node_type, chrome_id) is unique
+    await sqlExec(`
+      INSERT OR IGNORE INTO node_tag (node_id, tag_id)
+        SELECT g.into_id, nt.tag_id FROM node_tag nt JOIN tmp_merge g ON g.from_id = nt.node_id;
+      UPDATE node SET chrome_id=NULL, is_open=0 WHERE id IN (SELECT from_id FROM tmp_merge);
+      UPDATE node SET
+          chrome_id   = g.chrome_id,
+          is_open     = g.is_open,
+          position    = g.position,
+          is_pinned   = g.is_pinned,
+          title       = COALESCE(g.title, node.title),
+          favicon_url = COALESCE(g.favicon_url, node.favicon_url),
+          note_text   = COALESCE(node.note_text, g.note_text)
+        FROM tmp_merge g WHERE node.id = g.into_id;
+      DELETE FROM node_tag       WHERE node_id IN (SELECT from_id FROM tmp_merge);
+      DELETE FROM node           WHERE id      IN (SELECT from_id FROM tmp_merge);
+      DELETE FROM tmp_rule_match WHERE id      IN (SELECT from_id FROM tmp_merge);
+      DROP TABLE tmp_merge;
+    `);
 
     const base = (await sqlQuery(
       `SELECT COALESCE(MAX(order_by),-1)+1 b FROM node

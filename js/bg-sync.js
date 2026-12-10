@@ -1,7 +1,7 @@
 import {
   ensureDb, withDb, sqlQuery, sqlRun, sqlInsert, sqlExec,
   extractDomain, bgState, getRecursiveOpenChildren, getWinChromeId,
-  renumberOrderBy, rowsModified, cfgNum, NEXT_ROOT_ORDER, winSubtree, MOVE_SENTINEL_TTL_MS,
+  renumberOrderBy, rowsModified, cfgNum, NEXT_ROOT_ORDER, winSubtree, MOVE_SENTINEL_TTL_MS, winRect,
 } from './bg-db.js';
 import { applyAutoRules } from './bg-rules.js';
 
@@ -92,6 +92,25 @@ function queueWindowPositions(winChromeId) {
   }, 50);
 }
 
+// Keeps win_rect current so reopening a saved window restores its last geometry.
+// Coalesced: a resize/drag can emit a burst of events.
+const boundsPending = new Map();
+let boundsTimer = null;
+chrome.windows.onBoundsChanged.addListener(win => {
+  const rect = winRect(win);
+  if (!rect) return;
+  boundsPending.set(win.id, rect);
+  boundsTimer ??= setTimeout(() => {
+    boundsTimer = null;
+    const rows = [...boundsPending];
+    boundsPending.clear();
+    withDb(async () => {
+      for (const [cid, r] of rows)
+        await sqlRun(`UPDATE node SET win_rect=? WHERE node_type='win' AND chrome_id=?`, [r, cid]);
+    }).catch(e => console.error('saveWindowBounds:', e));
+  }, 300);
+});
+
 // ── Cascade helper (TabSQL-initiated moves follow the tree: descendants come along) ──
 
 export async function cascadeChildrenToChrome(nodeId, startIndex, windowId) {
@@ -174,7 +193,7 @@ export async function resync() {
     );
   `);
 
-  const winRows = wins.map(w => [w.id, w.type ?? 'normal', `${w.left}_${w.top}_${w.width}_${w.height}`]);
+  const winRows = wins.map(w => [w.id, w.type ?? 'normal', winRect(w)]);
   if (winRows.length) await sqlRun(
     `INSERT INTO tmp_node (chrome_id, node_type, relicons, win_rect)
      VALUES ${winRows.map(() => `(?,'win',?,?)`).join(',')}`,
@@ -557,12 +576,12 @@ export async function updateBadge() {
 
 async function onWindowCreated(win) {
   await ensureDb();
-  const rect     = `${win.left}_${win.top}_${win.width}_${win.height}`;
+  const rect     = winRect(win);
   const relicons = win.type ?? 'normal';
   const existingId = await nodeDbId(win.id, 'win');
   if (existingId != null) {
     await sqlRun(
-      `UPDATE node SET is_open=1, chrome_id=?, win_rect=?, relicons=? WHERE id=?`,
+      `UPDATE node SET is_open=1, chrome_id=?, win_rect=COALESCE(?, win_rect), relicons=? WHERE id=?`,
       [win.id, rect, relicons, existingId]
     );
   } else {

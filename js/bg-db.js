@@ -278,6 +278,19 @@ export function extractDomain(url) {
   try { return new URL(url).hostname || null; } catch { return null; }
 }
 
+// win_rect ("left_top_width_height") for a Chrome window; null while minimized or
+// fullscreen, whose reported bounds aren't geometry worth restoring.
+export const winRect = w =>
+  w.state === 'minimized' || w.state === 'fullscreen' ? null : `${w.left}_${w.top}_${w.width}_${w.height}`;
+
+// windows.create bounds from a win node's saved win_rect; {} when absent or garbled.
+export async function winBounds(winNodeId) {
+  const rect = (await sqlQuery(`SELECT win_rect FROM node WHERE id=?`, [winNodeId]))[0]?.win_rect;
+  const [left, top, width, height] = String(rect ?? '').split('_').map(Number);
+  return [left, top, width, height].every(Number.isFinite) && width > 0 && height > 0
+    ? { left, top, width, height } : {};
+}
+
 export function buildSearchWhere(q) {
   const terms = parseSearchTerms(q);
   const clauses = [], params = [];

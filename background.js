@@ -2,7 +2,7 @@ import {
   ensureDb, withDb, sqlQuery, sqlRun, sqlInsert, sqlExec, inTransaction,
   extractDomain, buildSearchWhere, DEFAULT_QUICK_QUERIES, bgState,
   getWinChromeId, getRecursiveOpenChildren, renumberOrderBy, rowsModified, NEXT_ROOT_ORDER,
-  winSubtree, TREE_STATS_SQL, onDbChanges,
+  winSubtree, TREE_STATS_SQL, onDbChanges, winRect, winBounds,
 } from './js/bg-db.js';
 import { executeActionRule, chromeMoveIntoWin, invalidateAutoRules } from './js/bg-rules.js';
 import { initialize, resync, dedupeWindows, cascadeChildrenToChrome, graftTabs, updateBadge } from './js/bg-sync.js';
@@ -193,11 +193,11 @@ async function handleMessage(cmd, payload) {
         tab = await chrome.tabs.create({ windowId: win.chrome_id, url: node.url, index: await tabIndexFor(win.id, id) });
         chrome.windows.update(win.chrome_id, { focused: true }).catch(() => {});
       } else if (win) {
-        const w = await chrome.windows.create({ url: node.url, focused: true });
+        const w = await chrome.windows.create({ url: node.url, focused: true, ...await winBounds(win.id) });
         tab = w.tabs?.[0];
         await sqlRun(
-          `UPDATE node SET is_open=1, chrome_id=?, relicons=?, win_rect=? WHERE id=?`,
-          [w.id, w.type ?? 'normal', `${w.left}_${w.top}_${w.width}_${w.height}`, win.id]
+          `UPDATE node SET is_open=1, chrome_id=?, relicons=?, win_rect=COALESCE(?, win_rect) WHERE id=?`,
+          [w.id, w.type ?? 'normal', winRect(w), win.id]
         );
       } else {
         tab = await chrome.tabs.create({ url: node.url });
@@ -226,7 +226,7 @@ async function handleMessage(cmd, payload) {
         SELECT id, url FROM d WHERE node_type='tab' AND is_saved=1 AND is_open=0 AND url != '' ORDER BY path
       `, [wid]);
       if (!savedTabs.length) return { ok: true };
-      const newWin = await chrome.windows.create({ url: savedTabs.map(t => t.url) });
+      const newWin = await chrome.windows.create({ url: savedTabs.map(t => t.url), ...await winBounds(wid) });
       const chromeTabs = newWin.tabs ?? [];
       chromeTabs.forEach(t => bgState.adoptedTabIds.add(t.id));
       await graftTabs(savedTabs.slice(0, chromeTabs.length).map((t, i) => [t.id, chromeTabs[i].id, i]));
@@ -464,7 +464,7 @@ async function handleMessage(cmd, payload) {
         winNodeId = await sqlInsert(
           `INSERT INTO node (node_type, is_open, is_saved, chrome_id, win_rect, relicons, parent_id, order_by)
            VALUES ('win',1,0,?,?,?,NULL,${NEXT_ROOT_ORDER})`,
-          [newWin.id, `${newWin.left}_${newWin.top}_${newWin.width}_${newWin.height}`, newWin.type ?? 'normal']
+          [newWin.id, winRect(newWin), newWin.type ?? 'normal']
         );
       }
 
