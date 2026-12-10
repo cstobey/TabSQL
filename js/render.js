@@ -81,7 +81,7 @@ export function rowHtml(n, depth, searchOpts = null) {
   const badge   = kidCount > 0 ? `<span class="badge">${kidCount}</span>` : '';
   const toggle  = `<span class="toggle">${kidCount > 0 ? (isColl ? '▶' : '▼') : ''}</span>`;
   const icon    = n.favicon_url?.startsWith('http')
-    ? `<img class="favicon" src="${escHtml(n.favicon_url)}" onerror="this.style.display='none'">`
+    ? `<img class="favicon" src="${escHtml(n.favicon_url)}">`
     : `<span class="icon">${nodeIcon(n)}</span>`;
   const saved   = n.is_saved && (isTab || n.node_type === 'win') ? `<span class="saved-dot" title="Saved"></span>` : '';
   const dup     = n.is_dup    ? `<span class="dup-dot" title="Duplicate URL"></span>` : '';

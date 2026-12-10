@@ -9,6 +9,11 @@ import { loadCfgActions } from './actions-cfg.js';
 
 const treeEl = document.getElementById('tree');
 
+// error doesn't bubble, and inline onerror is blocked by the extension CSP
+treeEl.addEventListener('error', e => {
+  if (e.target.classList?.contains('favicon')) e.target.style.display = 'none';
+}, true);
+
 // ── Click handler (select + collapse + double-click) ─────────────────────────
 
 treeEl.addEventListener('click', e => {
