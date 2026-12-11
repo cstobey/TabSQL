@@ -1,9 +1,9 @@
 import {
-  ensureDb, withDb, sqlQuery, sqlRun, sqlInsert, sqlExec,
-  extractDomain, bgState, getRecursiveOpenChildren, getWinChromeId,
+  ensureDb, withDb, withFlag, sqlQuery, sqlRun, sqlInsert, sqlExec,
+  bgState, getRecursiveOpenChildren, getWinChromeId,
   renumberOrderBy, rowsModified, cfgNum, NEXT_ROOT_ORDER, winSubtree, MOVE_SENTINEL_TTL_MS, winRect,
 } from './bg-db.js';
-import { applyAutoRules } from './bg-rules.js';
+import { SPLICE_OUT_DOOMED_SQL } from './rules-sql.js';
 
 async function nodeDbId(chromeId, type) {
   return (await sqlQuery(
@@ -14,21 +14,12 @@ async function nodeDbId(chromeId, type) {
 
 // ── Shared SQL helpers ────────────────────────────────────────────────────────
 
-// Requires TEMP TABLE tmp_doomed(id). Hops children of doomed nodes to their
-// grandparent one level per pass (chains of doomed ancestors converge), then drops
-// the doomed rows and their tag references.
+// Deletes and drops TEMP TABLE tmp_doomed(id) for Chrome-driven cleanup: the Chrome
+// objects are gone or rebound (no_close), and survivors splice up to their nearest kept
+// ancestor in place — doomed windows included (splice_win), unlike a plain window
+// delete, which takes its subtree.
 async function spliceOutDoomed() {
-  do {
-    await sqlRun(`
-      UPDATE node SET parent_id = (SELECT p.parent_id FROM node p WHERE p.id = node.parent_id)
-      WHERE parent_id IN (SELECT id FROM tmp_doomed) AND id NOT IN (SELECT id FROM tmp_doomed)`);
-  } while (await rowsModified());
-  await sqlExec(`
-    DELETE FROM node_tag     WHERE node_id     IN (SELECT id FROM tmp_doomed);
-    DELETE FROM win_auto_tag WHERE win_node_id IN (SELECT id FROM tmp_doomed);
-    DELETE FROM node         WHERE id          IN (SELECT id FROM tmp_doomed);
-    DROP TABLE tmp_doomed;
-  `);
+  await withFlag('no_close', () => withFlag('splice_win', () => sqlExec(SPLICE_OUT_DOOMED_SQL)));
 }
 
 // Binds Chrome tabs to existing nodes: pairs = [[nodeId, chromeTabId, tabIndex]].
@@ -46,10 +37,7 @@ export async function graftTabs(pairs) {
       WHERE node_type='tab' AND is_saved=0 AND chrome_id IN (SELECT chrome_id FROM tmp_open)
         AND id NOT IN (SELECT node_id FROM tmp_open);
   `);
-  const strayParents = (await sqlQuery(`SELECT DISTINCT parent_id FROM node WHERE id IN (SELECT id FROM tmp_doomed)`))
-    .map(r => r.parent_id);
   await spliceOutDoomed();
-  if (strayParents.length) await renumberOrderBy(strayParents);
   // chrome_id is cleared before reassignment: (node_type, chrome_id) is unique
   await sqlExec(`
     UPDATE node SET chrome_id=NULL, is_open=0
@@ -165,7 +153,12 @@ async function chromeReparentTab(tabChromeId) {
 //   5. open nodes no longer present in Chrome: saved ones (and windows holding
 //      anything saved or a textnote) close in place; the rest are deleted with
 //      survivors spliced up to the nearest kept ancestor
-export async function resync() {
+// Restored/unknown tabs don't run auto rules (no_rules), as before.
+export function resync() {
+  return withFlag('no_rules', resyncNow);
+}
+
+async function resyncNow() {
   await ensureDb();
   const [wins, groups] = await Promise.all([
     chrome.windows.getAll({ populate: true }),
@@ -185,7 +178,6 @@ export async function resync() {
       is_collapsed     INTEGER NOT NULL DEFAULT 0,
       title            TEXT,
       url              TEXT,
-      domain           TEXT,
       favicon_url      TEXT,
       color_active     TEXT,
       relicons         TEXT,
@@ -210,11 +202,11 @@ export async function resync() {
     return [t.id,
             t.groupId !== -1 ? t.groupId : w.id, t.groupId !== -1 ? 'group' : 'win',
             t.index ?? 0, t.pinned ? 1 : 0,
-            t.title ?? '', url, extractDomain(url), t.favIconUrl ?? ''];
+            t.title ?? '', url, t.favIconUrl ?? ''];
   }));
   if (tabRows.length) await sqlRun(
-    `INSERT INTO tmp_node (chrome_id, node_type, parent_chrome_id, parent_node_type, position, is_pinned, title, url, domain, favicon_url)
-     VALUES ${tabRows.map(() => `(?,'tab',?,?,?,?,?,?,?,?)`).join(',')}`,
+    `INSERT INTO tmp_node (chrome_id, node_type, parent_chrome_id, parent_node_type, position, is_pinned, title, url, favicon_url)
+     VALUES ${tabRows.map(() => `(?,'tab',?,?,?,?,?,?,?)`).join(',')}`,
     tabRows.flat()
   );
 
@@ -233,7 +225,6 @@ export async function resync() {
       is_collapsed = (SELECT t.is_collapsed FROM tmp_node t WHERE t.id = node.id),
       title        = COALESCE((SELECT t.title        FROM tmp_node t WHERE t.id = node.id), node.title),
       url          = COALESCE((SELECT t.url          FROM tmp_node t WHERE t.id = node.id), node.url),
-      domain       = COALESCE((SELECT t.domain       FROM tmp_node t WHERE t.id = node.id), node.domain),
       favicon_url  = COALESCE((SELECT t.favicon_url  FROM tmp_node t WHERE t.id = node.id), node.favicon_url),
       color_active = COALESCE((SELECT t.color_active FROM tmp_node t WHERE t.id = node.id), node.color_active),
       relicons     = COALESCE((SELECT t.relicons     FROM tmp_node t WHERE t.id = node.id), node.relicons),
@@ -257,9 +248,9 @@ export async function resync() {
     ${rematch} WHERE id IS NULL;
 
     INSERT INTO node
-      (chrome_id, node_type, is_open, is_saved, position, is_pinned, title, url, domain, favicon_url, parent_id, order_by, updated_at)
+      (chrome_id, node_type, is_open, is_saved, position, is_pinned, title, url, favicon_url, parent_id, order_by, updated_at)
     SELECT t.chrome_id, 'tab', 1, 0, t.position, t.is_pinned,
-           t.title, t.url, t.domain, t.favicon_url,
+           t.title, t.url, t.favicon_url,
            (SELECT n.id FROM node n WHERE n.chrome_id = t.parent_chrome_id AND n.node_type = t.parent_node_type),
            t.position,
            datetime('now')
@@ -444,9 +435,14 @@ export async function dedupeWindows() {
 // identity grafts onto the into-nodes (only non-live into-nodes are eligible then; a
 // closed from-window offers only its non-live nodes, so divergent live tabs stay
 // tracked). Unpaired from-children reparent under intoId, the from win node
-// disappears, and a live from-window's chrome_id moves onto intoId.
+// disappears, and a live from-window's chrome_id moves onto intoId — so nothing
+// closes in Chrome (no_close) and the carried-over titles don't run rules (no_rules).
 // Requires TEMP TABLE tmp_live.
-async function mergeWindow(fromId, intoId, fromLive) {
+function mergeWindow(fromId, intoId, fromLive) {
+  return withFlag('no_close', () => withFlag('no_rules', () => mergeWindowNow(fromId, intoId, fromLive)));
+}
+
+async function mergeWindowNow(fromId, intoId, fromLive) {
   const f = Math.trunc(+fromId), c = Math.trunc(+intoId);
   const fromSide = kind => fromLive ? isLive(kind) : `NOT ${isLive(kind)}`;
   const intoSide = kind => fromLive ? `NOT ${isLive(kind)}` : '1';
@@ -511,8 +507,6 @@ async function mergeWindow(fromId, intoId, fromLive) {
 
     INSERT OR IGNORE INTO win_auto_tag (win_node_id, tag_id)
       SELECT ${c}, tag_id FROM win_auto_tag WHERE win_node_id=${f};
-    DELETE FROM win_auto_tag WHERE win_node_id=${f};
-    DELETE FROM node_tag WHERE node_id=${f};
     DELETE FROM node WHERE id=${f};
     DROP TABLE tmp_pairs;
     DROP TABLE tmp_gpairs;
@@ -592,7 +586,6 @@ async function onWindowCreated(win) {
     );
     scheduleAdoption();
   }
-  await updateBadge();
 }
 
 async function onWindowRemoved(winId) {
@@ -605,7 +598,6 @@ async function onWindowRemoved(winId) {
   const winNodeId = await nodeDbId(winId, 'win');
   if (!winNodeId) return;
   await closeWindowNode(winNodeId);
-  await updateBadge();
 }
 
 // ── Tab events ────────────────────────────────────────────────────────────────
@@ -615,7 +607,8 @@ async function onWindowRemoved(winId) {
 //   silent adopt   — a recently saved, closed tab with the same URL under this same
 //                    window: Ctrl+Shift+T style restores re-attach instead of duplicating
 // New nodes parent to their opener tab, else their group, else the parent of the
-// preceding tab, else the window; window auto-tags then all is_auto rules apply to them.
+// preceding tab, else the window; window auto-tags apply here, then all is_auto rules
+// at settle (queued by the insert trigger, so they see the tags).
 async function onTabCreated(tab) {
   await ensureDb();
 
@@ -638,10 +631,7 @@ async function onTabCreated(tab) {
                    ORDER BY updated_at DESC LIMIT 1)`,
       { ':cid': tab.id, ':pos': tab.index ?? 0, ':win': winNodeId, ':url': url, ':cut': `-${hours} hours` }
     );
-    if (await rowsModified()) {
-      await updateBadge();
-      return;
-    }
+    if (await rowsModified()) return;
   }
 
   let pid = null;
@@ -663,15 +653,17 @@ async function onTabCreated(tab) {
   let newTabId;
   if (existingId) {
     await sqlRun(
-      `UPDATE node SET is_open=1, is_pinned=?, title=?, url=?, domain=?, favicon_url=?, position=? WHERE id=?`,
-      [tab.pinned ? 1 : 0, tab.title ?? '', url, extractDomain(url), tab.favIconUrl ?? '', tab.index ?? 0, existingId]
+      `UPDATE node SET is_open=1, is_pinned=?, title=?, url=?, favicon_url=?, position=? WHERE id=?`,
+      [tab.pinned ? 1 : 0, tab.title ?? '', url, tab.favIconUrl ?? '', tab.index ?? 0, existingId]
     );
+    // a created tab always gets the auto rules, even when url/title didn't change here
+    await sqlRun(`INSERT OR IGNORE INTO q_rules VALUES (?)`, [existingId]);
     newTabId = existingId;
   } else {
     newTabId = await sqlInsert(
-      `INSERT INTO node (node_type, is_open, is_saved, is_pinned, chrome_id, title, url, domain, favicon_url, position, order_by, parent_id)
-       VALUES ('tab',1,0,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(order_by),-1)+1 FROM node WHERE parent_id IS ?),?)`,
-      [tab.pinned ? 1 : 0, tab.id, tab.title ?? '', url, extractDomain(url),
+      `INSERT INTO node (node_type, is_open, is_saved, is_pinned, chrome_id, title, url, favicon_url, position, order_by, parent_id)
+       VALUES ('tab',1,0,?,?,?,?,?,?,(SELECT COALESCE(MAX(order_by),-1)+1 FROM node WHERE parent_id IS ?),?)`,
+      [tab.pinned ? 1 : 0, tab.id, tab.title ?? '', url,
        tab.favIconUrl ?? '', tab.index ?? 0, pid ?? null, pid ?? null]
     );
   }
@@ -685,13 +677,12 @@ async function onTabCreated(tab) {
       scheduleAdoption();
     }
   }
-  await applyAutoRules(newTabId);
   queueWindowPositions(tab.windowId);
-  await updateBadge();
 }
 
 // Saved tabs close in place (is_saved is sticky — rules already ran at add/refresh
-// time); unsaved tabs are removed with their children spliced onto their parent.
+// time); unsaved tabs are removed with their children spliced onto their parent
+// (tabsql_splice). The Chrome tab is already gone: no_close.
 async function onTabRemoved(tabId, info) {
   await ensureDb();
   const row = (await sqlQuery(
@@ -703,17 +694,13 @@ async function onTabRemoved(tabId, info) {
   if (row.is_saved) {
     await sqlRun(`UPDATE node SET is_open=0, chrome_id=NULL WHERE id=?`, [row.id]);
   } else {
-    await sqlRun(`UPDATE node SET parent_id=? WHERE parent_id=?`, [row.parent_id, row.id]);
-    await sqlRun(`DELETE FROM node_tag WHERE node_id=?`, [row.id]);
-    await sqlRun(`DELETE FROM node WHERE id=?`, [row.id]);
+    await withFlag('no_close', () => sqlRun(`DELETE FROM node WHERE id=?`, [row.id]));
   }
 
   if (!info?.isWindowClosing) {
     const winChromeId = await getWinChromeId(row.parent_id);
     queueWindowPositions(winChromeId);
   }
-  await renumberOrderBy([row.parent_id]);
-  await updateBadge();
 }
 
 async function onTabMoved(tabId, moveInfo) {
@@ -760,11 +747,11 @@ async function onTabUpdated(tabId, changeInfo, tab) {
   }
   if (changeInfo.url || changeInfo.title || changeInfo.favIconUrl) {
     const url = tab.url ?? '';
+    // a url/title change queues the auto rules (tabsql_rules_upd)
     await sqlRun(
-      `UPDATE node SET title=?, url=?, domain=?, favicon_url=? WHERE id=?`,
-      [tab.title ?? '', url, extractDomain(url), tab.favIconUrl ?? '', id]
+      `UPDATE node SET title=?, url=?, favicon_url=? WHERE id=?`,
+      [tab.title ?? '', url, tab.favIconUrl ?? '', id]
     );
-    if (changeInfo.url || changeInfo.title) await applyAutoRules(id);
   }
 }
 
@@ -790,16 +777,11 @@ export async function upsertTabGroup(group) {
   }
 }
 
+// Children splice onto the group's parent; Chrome already ungrouped them (no_close)
 async function onTabGroupRemoved(group) {
   await ensureDb();
-  const groupNode = (await sqlQuery(
-    `SELECT id, parent_id FROM node WHERE node_type='group' AND chrome_id=? LIMIT 1`,
-    [group.id]
-  ))[0];
-  if (!groupNode) return;
-  await sqlRun(`UPDATE node SET parent_id=? WHERE parent_id=?`, [groupNode.parent_id, groupNode.id]);
-  await sqlRun(`DELETE FROM node WHERE id=?`, [groupNode.id]);
-  await renumberOrderBy([groupNode.parent_id]);
+  await withFlag('no_close', () =>
+    sqlRun(`DELETE FROM node WHERE node_type='group' AND chrome_id=?`, [group.id]));
 }
 
 // ── Listeners ─────────────────────────────────────────────────────────────────

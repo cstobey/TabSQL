@@ -1,7 +1,8 @@
 import {
-  sqlQuery, sqlRun, sqlExec, sqlInsert, rowsModified,
+  sqlQuery, sqlRun, sqlExec, sqlInsert, rowsModified, withFlag,
   buildSearchWhere, renumberOrderBy, bgState, NEXT_ROOT_ORDER, winSubtree, winRect, winBounds,
 } from './bg-db.js';
+import { seg } from './rules-sql.js';
 
 // Fills TEMP TABLE tmp_rule_match(id) with node ids matching the rule condition.
 // SQL conditions must yield an `id` column; a failing condition matches nothing.
@@ -32,7 +33,9 @@ const getAutoRules = async () =>
 // closed root-level window when absent. Numeric target_win_id is the legacy fallback
 // for rules saved before named targets existed.
 async function resolveTargetWin(cfg) {
-  if (!cfg.window_name) return cfg.target_win_id ?? null;
+  if (!cfg.window_name) {
+    return (await sqlQuery(`SELECT id FROM node WHERE id=? AND node_type='win'`, [cfg.target_win_id ?? null]))[0]?.id ?? null;
+  }
   const row = (await sqlQuery(
     `SELECT id FROM node WHERE node_type='win' AND title=? ORDER BY is_open DESC, updated_at DESC LIMIT 1`,
     [cfg.window_name]
@@ -49,9 +52,9 @@ async function resolveTargetWin(cfg) {
 async function treeTabOrder(winId) {
   return (await sqlQuery(`
     WITH RECURSIVE d(id, node_type, is_open, chrome_id, path) AS (
-      SELECT id, node_type, is_open, chrome_id, printf('%08d', order_by) FROM node WHERE parent_id=?
+      SELECT id, node_type, is_open, chrome_id, ${seg('order_by')} FROM node WHERE parent_id=?
       UNION ALL
-      SELECT n.id, n.node_type, n.is_open, n.chrome_id, d.path || '/' || printf('%08d', n.order_by)
+      SELECT n.id, n.node_type, n.is_open, n.chrome_id, d.path || '/' || ${seg('n.order_by')}
       FROM node n JOIN d ON n.parent_id = d.id WHERE d.node_type != 'win'
     ) SELECT chrome_id FROM d WHERE node_type='tab' AND is_open=1 AND chrome_id IS NOT NULL ORDER BY path`,
     [winId])).map(r => r.chrome_id);
@@ -108,15 +111,18 @@ export async function chromeMoveIntoWin(winId, tabChromeIds) {
 }
 
 const ACTIONS = {
+  // A deleted tag leaves rules pointing at nothing; the FK would reject the insert
   async add_tag(cfg) {
     if (!cfg.tag_id) return 0;
-    await sqlRun(`INSERT OR IGNORE INTO node_tag (node_id, tag_id) SELECT id, ? FROM tmp_rule_match`, [cfg.tag_id]);
+    await sqlRun(
+      `INSERT OR IGNORE INTO node_tag (node_id, tag_id)
+       SELECT id, :t FROM tmp_rule_match WHERE EXISTS (SELECT 1 FROM tag WHERE id = :t)`,
+      { ':t': cfg.tag_id });
     return await rowsModified();
   },
 
-  // Deletes matched subtrees (like delete_node) after the optional age gate, closing
-  // any open Chrome tabs/windows they contain. DB rows are removed first so the
-  // resulting Chrome close events find nothing and no-op.
+  // Deletes matched subtrees (like delete_node) after the optional age gate; settle
+  // closes any open Chrome tabs/windows they contained.
   async delete(cfg) {
     const days = +(cfg.delay_days ?? 0);
     if (days > 0) {
@@ -127,7 +133,7 @@ const ACTIONS = {
     }
     const count = (await sqlQuery(`SELECT COUNT(*) c FROM tmp_rule_match`))[0].c;
     if (!count) return 0;
-    await sqlExec(`
+    await withFlag('cascade', () => sqlExec(`
       DROP TABLE IF EXISTS tmp_doomed;
       CREATE TEMP TABLE tmp_doomed AS
         WITH RECURSIVE d(id) AS (
@@ -135,21 +141,9 @@ const ACTIONS = {
           UNION
           SELECT n.id FROM node n JOIN d ON n.parent_id = d.id
         ) SELECT id FROM d;
-    `);
-    await sqlExec(`
-      DELETE FROM node_tag     WHERE node_id     IN (SELECT id FROM tmp_doomed);
-      DELETE FROM win_auto_tag WHERE win_node_id IN (SELECT id FROM tmp_doomed);
-    `);
-    const closers = (await sqlQuery(`
-      DELETE FROM node WHERE id IN (SELECT id FROM tmp_doomed)
-      RETURNING node_type, chrome_id, is_open`
-    )).filter(r => r.is_open && r.chrome_id);
-    await sqlExec(`DROP TABLE tmp_doomed`);
-    for (const w of closers.filter(r => r.node_type === 'win')) {
-      try { await chrome.windows.remove(w.chrome_id); } catch {}
-    }
-    const tabIds = closers.filter(r => r.node_type === 'tab').map(r => r.chrome_id);
-    if (tabIds.length) { try { await chrome.tabs.remove(tabIds); } catch {} }
+      DELETE FROM node WHERE id IN (SELECT id FROM tmp_doomed);
+      DROP TABLE tmp_doomed;
+    `));
     return count;
   },
 
@@ -214,7 +208,6 @@ const ACTIONS = {
           favicon_url = COALESCE(g.favicon_url, node.favicon_url),
           note_text   = COALESCE(node.note_text, g.note_text)
         FROM tmp_merge g WHERE node.id = g.into_id;
-      DELETE FROM node_tag       WHERE node_id IN (SELECT from_id FROM tmp_merge);
       DELETE FROM node           WHERE id      IN (SELECT from_id FROM tmp_merge);
       DELETE FROM tmp_rule_match WHERE id      IN (SELECT from_id FROM tmp_merge);
       DROP TABLE tmp_merge;
@@ -247,16 +240,21 @@ const ACTIONS = {
   },
 };
 
-export async function executeActionRule(rule) {
-  if (!await matchRule(rule)) return 0;
-  const cfg = rule.config ? JSON.parse(rule.config) : {};
-  const count = ACTIONS[rule.action_type] ? await ACTIONS[rule.action_type](cfg) : 0;
-  await sqlExec(`DROP TABLE IF EXISTS tmp_rule_match`);
-  return count;
+// Whole-tree run (run_action_rule / run_auto_actions): rows the action renames or
+// creates don't re-queue auto rules.
+export function executeActionRule(rule) {
+  return withFlag('rules_running', async () => {
+    if (!await matchRule(rule)) return 0;
+    const cfg = rule.config ? JSON.parse(rule.config) : {};
+    const count = ACTIONS[rule.action_type] ? await ACTIONS[rule.action_type](cfg) : 0;
+    await sqlExec(`DROP TABLE IF EXISTS tmp_rule_match`);
+    return count;
+  });
 }
 
-// Runs every is_auto rule against ONE node — called on tab create and on url/title
-// refresh, so auto rules fire as tabs appear/change instead of only via "run all".
+// Runs every is_auto rule against ONE node — settle calls it (under rules_running) for
+// each tab the triggers queued on insert or url/title change, so auto rules fire as
+// tabs appear/change instead of only via "run all".
 // The match set is narrowed to nodeId so each action's batch SQL touches nothing else;
 // save_on_close therefore marks the tab while it is still open. Stops early if an
 // action (delete/move) removed the node.

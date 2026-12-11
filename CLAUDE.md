@@ -15,10 +15,12 @@ Chrome extension (Manifest V3) that manages browser tabs in a persistent tree vi
 | `lib/wa-sqlite/` | Vendored wa-sqlite v1.2.0 (upstream layout kept so relative imports resolve): `dist/wa-sqlite-async.{mjs,wasm}` (Asyncify build), `src/sqlite-api.js`, `src/examples/IDBMirrorVFS.js` (storage), `src/examples/MemoryVFS.js` (legacy import only). npm is unreachable from this environment; files were fetched from the GitHub release tag. |
 | `lib/codemirror.js` | Vendored CodeMirror 6 bundle (committed). Built by `npm install && npm run build:cm` from `scripts/codemirror.entry.js` (a re-export list — add an export there when `js/sql-editor.js` needs a new CM symbol, then rebuild). Upstream CM moved off GitHub to code.haverbeke.berlin; npm packages are still current. |
 | `js/sql-editor.js` | `createSqlEditor(parent, { onRun, placeholderText })` — CodeMirror SQL editor (SQLite dialect, theme via CSS vars, Tab = accept/open completion, Mod-Enter = run). Returns a textarea-like `{ value, focus, setSchema }`. |
+| `js/rules-sql.js` | Every piece of schema SQL as plain `export const NAME = \`...\`` constants: persistent DDL (`SCHEMA_SQL`, `TAG_TABLES_SQL`, `INDEX_SQL`, `NODE_TOUCH_SQL`, migrations), the TEMP change feed (`DIRTY_SQL`), the TEMP data rules (`RULES_TEMP_SQL` queues/flags/`pending` view, `RULE_TRIGGERS_SQL`, `DOMAIN_EXPR`), and settle SQL (`SETTLE_ORDER_SQL`, `CLOSE_PRUNE_SQL`, `PURGE_SQL`, `SPLICE_OUT_DOOMED_SQL`); plus `seg(x)`, the fixed-width order_by sort key for DFS path strings. `test/harness.py` parses and runs these constants, so keep them in that form: no backslashes, `${...}` only for earlier constants. |
+| `test/` | Stdlib-Python test harness for the schema/triggers/settle loop (`python3 -m unittest discover -s test`). `harness.py`: `new_db()` (real schema + TEMP objects, FKs on), `DbCase`, `tree()`/`mk()` builders, `children`/`dfs`/`dump`, ports of `withDb`'s settle (`settle`, `run_handler`), `with_flag`, `renumber`, `splice_out_doomed`, and a recording `FakeChrome`. Test modules by topic; see `test/README.md` for adding cases. Port changes to `applySchema`/settle/`withFlag` there too. |
 | `js/common.js` | Shared pure logic used by both the service worker and the sidebar: `parseSearchTerms`. No DOM, Chrome API, or SQL dependencies. |
-| `js/bg-db.js` | DB init, schema (`applySchema`), `withDb` (entry-point mutex + transaction), SQL helpers — all async — (`sqlQuery`, `sqlRun` — via an LRU prepared-statement cache — `sqlInsert`, `sqlExec`, `inTransaction` (savepoint), `rowsModified`), `buildSearchWhere`, `renumberOrderBy`, `winRect`/`winBounds` (win_rect ↔ Chrome bounds), `NEXT_ROOT_ORDER`, `cfgNum`, `winSubtree` (SQL for a win's descendant ids, stopping at nested wins — use instead of `node_tree` for one window), the change feed (`installDirtyTracking`, `takeChanges`, `onDbChanges`, `TREE_STATS_SQL`), `getRecursiveOpenChildren`, `getWinChromeId`, `bgState`, `MOVE_SENTINEL_TTL_MS`. |
-| `js/bg-rules.js` | Rule engine: `executeActionRule` (batch SQL per action via `tmp_rule_match`), `applyAutoRules` (all `is_auto` rules against one node at tab add/refresh; the node id is pushed into the condition query, and the rule list is cached until `invalidateAutoRules` — called on rule save/delete and non-SELECT `bulk_exec`/`exec_raw`), `chromeMoveIntoWin` (chrome-move open tabs into a win node at the strip index implied by DFS tree order — one move per tab, since the `movingTabIds` sentinel is single-use — reopening it around the first tab if closed). |
-| `js/bg-sync.js` | Chrome event handlers (`onTab*`, `onWindow*`, `onTabGroup*`), `resync`, `initialize`, `adoptWindows`/`mergeWindow`/`scheduleAdoption` (restore adoption), `dedupeWindows`, `chromeReparentTab`, `cascadeChildrenToChrome`, `graftTabs` (bind new Chrome tabs to existing nodes, removing raced strays), `queueWindowPositions` (50ms-coalesced position refresh), `updateBadge` (skips unchanged counts), `upsertTabGroup`. |
+| `js/bg-db.js` | DB init (`PRAGMA foreign_keys=ON`, `installRuleTriggers`), schema (`applySchema`, running the `rules-sql.js` constants), `withDb` (entry-point mutex + transaction + `settle` before COMMIT), `withFlag` (scoped `ctl` flag), `onSettle` (rules/badge hooks, wired in background.js), `ensureRuleTriggers` (reinstalls TEMP objects raw SQL dropped), SQL helpers — all async — (`sqlQuery`, `sqlRun` — via an LRU prepared-statement cache — `sqlInsert`, `sqlExec`, `inTransaction` (savepoint), `rowsModified`), `buildSearchWhere`, `renumberOrderBy`, `winRect`/`winBounds` (win_rect ↔ Chrome bounds), `NEXT_ROOT_ORDER`, `cfgNum`, `winSubtree` (SQL for a win's descendant ids, stopping at nested wins — use instead of `node_tree` for one window), the change feed (`takeChanges`, `onDbChanges`, `TREE_STATS_SQL`), `getRecursiveOpenChildren`, `getWinChromeId`, `bgState`, `MOVE_SENTINEL_TTL_MS`. |
+| `js/bg-rules.js` | Rule engine: `executeActionRule` (batch SQL per action via `tmp_rule_match`), `applyAutoRules` (all `is_auto` rules against one node; settle runs it for each tab the triggers queued on insert or url/title change; the node id is pushed into the condition query, and the rule list is cached until `invalidateAutoRules` — called on rule save/delete and non-SELECT `bulk_exec`/`exec_raw`), `chromeMoveIntoWin` (chrome-move open tabs into a win node at the strip index implied by DFS tree order — one move per tab, since the `movingTabIds` sentinel is single-use — reopening it around the first tab if closed). |
+| `js/bg-sync.js` | Chrome event handlers (`onTab*`, `onWindow*`, `onTabGroup*`), `resync`, `initialize`, `adoptWindows`/`mergeWindow`/`scheduleAdoption` (restore adoption), `dedupeWindows`, `chromeReparentTab`, `cascadeChildrenToChrome`, `graftTabs` (bind new Chrome tabs to existing nodes, removing raced strays), `spliceOutDoomed` (Chrome-driven bulk delete of `tmp_doomed` under `no_close` + `splice_win`), `queueWindowPositions` (50ms-coalesced position refresh), `updateBadge` (skips unchanged counts; called by settle's badge signal and at boot), `upsertTabGroup`. |
 | `js/bg-popup.js` | `openOrFocusPopup`, `onBoundsChanged` (saves popup geometry to config), toolbar/command listeners. |
 | `js/state.js` | Exports a single `state` object holding all shared mutable UI state. |
 | `js/db-api.js` | Exports `db` — the sidebar-side message wrapper (`db.send`, `db.query`, etc.) — and `onPush(onChange, onReconnect)`, which opens the `sidebar` port: it receives change pushes, a 20s ping keeps the service worker warm, and it reconnects (then reloads) after the worker restarts. |
@@ -49,7 +51,7 @@ order_by      INTEGER  -- sibling order in the tree; kept packed 0..n-1 per pare
 chrome_id     INTEGER  -- Chrome window/tab/tabGroup ID; NULL when is_open=0; unique per (node_type, chrome_id)
 title         TEXT
 url           TEXT
-domain        TEXT  -- hostname extracted from url, auto-populated by upsertNode
+domain        TEXT  -- hostname extracted from url by the tabsql_domain_* triggers
 favicon_url   TEXT
 note_text     TEXT
 color_active  TEXT  -- for group nodes: Chrome tab group color name (e.g. 'blue', 'red')
@@ -60,13 +62,13 @@ created_at    TEXT  -- datetime('now')
 updated_at    TEXT  -- datetime('now')
 ```
 
-`domain` is auto-populated by `extractDomain(url)` whenever `url` is set.
+`domain` is trigger-managed (`DOMAIN_EXPR` in rules-sql.js, an SQL approximation of `new URL(url).hostname || null`; known differences — IDN/punycode, percent-decoding, IPv4/IPv6 normalisation — are listed in `test/test_domain.py`). It is derived on INSERT when NULL and on UPDATE when `url` changes and the same statement didn't also set `domain`, so an explicitly written domain wins.
 
 **`updated_at` is trigger-managed** (`node_touch`, created in `applySchema`): it bumps only when a meaningful column changes (`parent_id`, `node_type`, `is_open`, `is_saved`, `is_pinned`, `title`, `url`, `note_text`, `color_*`). Chrome-mirror churn (`position`, `chrome_id`, `favicon_url`, `win_rect`, `is_collapsed`) and `order_by` renumbering don't count. Don't write `updated_at=datetime('now')` in UPDATEs — except user-initiated moves (`move_node`, `chromeReparentTab`), which set it explicitly because a same-parent reorder only changes `order_by`; the trigger skips rows whose statement already changed `updated_at`. Delete rules' `delay_days` and restore-adoption windows therefore measure time since the last real change.
 
-**`is_saved` is orthogonal to `is_open`** — a tab can be open AND saved at once (shown with a green `.saved-dot`). `is_saved` means "keep this node": closing a saved tab/window keeps the row in place (`is_open=0, chrome_id=NULL`, parent/order untouched); closing an unsaved tab deletes the row and splices its children onto its parent. Only tree-side delete removes a saved node. Auto `save_on_close` rules set `is_saved` when a tab is created or its url/title changes — never at close time. Reopening a saved node keeps `is_saved=1`.
+**`is_saved` is orthogonal to `is_open`** — a tab can be open AND saved at once (shown with a green `.saved-dot`). `is_saved` means "keep this node": closing a saved tab/window keeps the row in place (`is_open=0, chrome_id=NULL`, parent/order untouched); closing an unsaved tab deletes the row and splices its children onto its parent. Only a delete (tree-side, rule, or raw SQL) removes a saved node; deleting a window removes its whole subtree, saved or not. Auto `save_on_close` rules set `is_saved` when a tab is created or its url/title changes — never at close time. Reopening a saved node keeps `is_saved=1`.
 
-There is no root node: windows (and anything dragged to the top) have `parent_id IS NULL`. `applySchema()` migrates away the former `session` root by promoting its children. New root nodes take `order_by = NEXT_ROOT_ORDER`. `order_by` is renumbered (`renumberOrderBy` in bg-db.js, two-phase via temp table; a `null` in its parent-id list means the root level) after any structural mutation.
+There is no root node: windows (and anything dragged to the top) have `parent_id IS NULL`. `applySchema()` migrates away the former `session` root by promoting its children. New root nodes take `order_by = NEXT_ROOT_ORDER`. `order_by` is renumbered automatically: triggers queue every parent whose children were inserted out of append order, moved, reordered or deleted (`q_ord`), and settle re-packs them before COMMIT (`SETTLE_ORDER_SQL`, ranks materialised in `tmp_ord` first). Fractional slots (`order_by - 0.5`) and splice keys sort correctly. Handlers that read packed order or DFS paths before returning call `renumberOrderBy(parentIds)` (bg-db.js; `null` in the list = root level, no argument = every parent), which runs the same SQL early. DFS path strings use `seg(order_by)` (fixed-width `printf('%018.6f', x + 1e9)`), never `printf('%08d')`, so unrenumbered fractional/negative values still sort.
 
 ### Views
 - `tab_flat` — all tab nodes joined with their parent info
@@ -90,10 +92,11 @@ color TEXT  -- CSS color string, e.g. '#7c9ef8'
 
 ### `node_tag` table (many-to-many)
 ```
-node_id  INTEGER NOT NULL
-tag_id   INTEGER NOT NULL
+node_id  INTEGER NOT NULL → node(id) ON DELETE CASCADE
+tag_id   INTEGER NOT NULL → tag(id)  ON DELETE CASCADE
 PRIMARY KEY (node_id, tag_id)
 ```
+Foreign keys are ON (`PRAGMA foreign_keys=ON` before any BEGIN), so deleting a node or tag removes its tag rows — never delete them by hand. `node.parent_id → node(id)` is NO ACTION: a dangling parent fails with SQLite's generic `FOREIGN KEY constraint failed`. Existing DBs were migrated once (`FK_MIGRATION_SQL`, detected by `node_tag` lacking `REFERENCES`), dropping orphan tag rows and NULLing dangling parents.
 
 ### `config` table
 Key/value store for persistent settings. Written by `set_config`, read by `get_config`.
@@ -112,8 +115,8 @@ Used keys:
 ### `win_auto_tag` table
 When a tag is registered here for a window node, `onTabCreated` automatically inserts into `node_tag` for every new tab opened in that window.
 ```
-win_node_id  INTEGER NOT NULL
-tag_id       INTEGER NOT NULL
+win_node_id  INTEGER NOT NULL → node(id) ON DELETE CASCADE
+tag_id       INTEGER NOT NULL → tag(id)  ON DELETE CASCADE
 PRIMARY KEY (win_node_id, tag_id)
 ```
 Removing a win_auto_tag entry stops future auto-tagging but does NOT remove the tag from existing node_tag rows.
@@ -138,6 +141,28 @@ Every `is_auto` rule (any action type) also runs per-node via `applyAutoRules(no
 - `delete`: after the `delay_days` age gate, deletes the matched subtrees (recursive CTE, like `delete_node`) and closes any open Chrome tabs/windows they contained. Rows are deleted before the Chrome close so the resulting events no-op.
 - `move`: resolves `config.window_name` to a win node by title, creating it as a saved closed root-level window when absent. Matched tabs reparent under it (relative order kept, appended); each moved tab's descendants splice onto its former parent. If a moved tab is open and the target window is closed, the window is reopened around that tab via `chrome.windows.create({tabId})` (its own saved children stay closed) and remaining open tabs are chrome-moved in. A matched tab whose url has a saved closed node in the target window (paired by url + rank) merges into that node instead — the existing node keeps its id/place/created_at and takes the chrome_id, tags, and note if it had none.
 - `add_tag`: single `INSERT OR IGNORE ... SELECT`.
+
+## Data rules: TEMP triggers + settle
+
+Raw SQL in the SQL panel (`bulk_exec`) obeys the same rules as the extension's handlers because the rules live in connection-local TEMP triggers (`RULE_TRIGGERS_SQL`, all named `tabsql_*`, installed by `installRuleTriggers` in `_initDb`; `ensureRuleTriggers` reinstalls after non-SELECT `bulk_exec`/`exec_raw`, since e.g. `DROP TABLE node` drops them). Triggers do cheap per-row work and queue the rest into TEMP tables; `withDb` runs `settle()` after the handler (also when it threw) and before `takeChanges`/COMMIT.
+
+| Rule | Trigger | Notes |
+|---|---|---|
+| Delete splices | `tabsql_splice` (BEFORE DELETE, non-win, has children) | Children move to the deleted node's *current* parent and get a path key in `splice_key` (`seg(deleted's key)/seg(child's key)`), so settle's renumber puts them exactly in the deleted node's slot even across nested deletes in one transaction. A key is valid only while `to_parent` = the row's parent and is dropped when the row is moved/reordered. A deleted live group also queues `q_ungroup` for its open tabs. |
+| Window delete cascades | `tabsql_win_cascade` (BEFORE DELETE, win) | Deletes the whole subtree (open or closed window), under the internal `cascade_inner` flag. `recursive_triggers` stays OFF: the nested DELETE fires every other trigger, not this one. |
+| Delete side effects | `tabsql_node_del` | Open tab/win rows → `q_close` (unless `no_close`); parent → `q_ord` unless it was the last sibling; open tab → `badge`. |
+| Order packing | `tabsql_node_ins`, `tabsql_node_move` | Mark old/new parent in `q_ord` (packed appends mark nothing). |
+| Auto rules | `tabsql_node_ins`, `tabsql_rules_upd` | New tab, or tab url/title change → `q_rules`, unless `no_rules`/`rules_running`. |
+| Badge | `tabsql_node_ins`/`_del`, `tabsql_badge_upd` | Open-tab count may have changed → `ctl('badge')`. |
+| `domain` | `tabsql_domain_ins`/`_upd` | See schema above. |
+| Closed ⇒ no chrome_id | `tabsql_closed_no_chrome_id` | `is_open` set to 0 NULLs `chrome_id` (Chrome reuses ids). |
+| Guards | `tabsql_guard_cycle_*`, `tabsql_guard_type_*` | `RAISE(ABORT, ...)` with a fixed message (no ids: `RAISE` takes only a literal before SQLite 3.48, and the test harness runs 3.46); the SQL panel shows it verbatim. |
+
+`ctl(k)` holds behaviour flags — `cascade` (deletes don't splice; caller deletes whole subtrees: `delete_node`, delete rule, `exec_raw`), `splice_win` (windows splice too: `spliceOutDoomed` only), `no_close` (Chrome object already gone/rebound), `no_rules` (imports, resync, adoption/merge), `rules_running`, `renumbering`, `cascade_inner` — set with `withFlag(k, fn)`, plus the one-shot `badge` signal. The TEMP view `pending(k)` derives the outstanding work from the queues (`ord`, `close`, `ungroup`, `rules`, `badge`); settle reads it once per pass (max 5; hitting the cap logs a feedback loop) and runs `settleOrder` (`SETTLE_ORDER_SQL`: renumber every `q_ord` parent honouring splice keys), `settleClose` (drops `q_close` rows whose `(node_type, chrome_id)` a surviving node now holds — the safety net for graft/merge/adoption — then `tabs.remove`, `windows.remove`, `tabs.ungroup`, each with a 3s timeout), `settleRules` (`applyAutoRules` per queued id still present, under `rules_running`), `settleBadge`. Then `PURGE_SQL` empties every queue and `ctl` unconditionally: queue rows must never outlive the transaction (a stale `q_close` after a restart could close the wrong tab). ROLLBACK / savepoint rollback revert TEMP state like any other.
+
+Deletes that close Chrome objects are therefore delete-triggered only — UPDATEs of `is_open`/`chrome_id` never close anything (`initialize()` NULLs every chrome_id on restart). Never `INSERT OR REPLACE` into `node`: REPLACE deletes without firing delete triggers; use `INSERT ... ON CONFLICT(id) DO UPDATE`.
+
+Known limits of raw SQL: `UPDATE`s on open rows are DB-only — `parent_id`/`order_by` don't move tabs in the strip, `url` doesn't navigate, `is_pinned`/`is_collapsed`/`color_active` don't update live objects, `is_open`/`chrome_id` edits aren't reconciled. A raw `INSERT` without `order_by` gets 0 (sorts first; ties by id). Raw edits to `config`/`tag`/`quick_query` aren't pushed to the sidebar. Statements that can't run in a transaction fail (see Known constraints).
 
 ## Node types
 
@@ -206,10 +231,10 @@ Chrome reuses small integer ids across restarts, so `initialize()` detects a new
 The ↺ button sends `resync { dedupe: true }`; after resync, `dedupeWindows` repeatedly merges the weakest redundant window: one whose every distinct tab URL exists in a single other window. When two windows cover each other the deeper nesting (max descendant level below the win) survives, then more tabs, then older id. Two live windows are never merged. A live redundant window grafts its Chrome identity onto the kept closed one; a closed one just folds in. The same adoption runs debounced (`scheduleAdoption`, 1.5s) after tab/window creation bursts for post-boot restores, and `onTabCreated` silently re-attaches a single restored tab to a recently saved same-URL node under the same window (Ctrl+Shift+T).
 
 ### resync stale cleanup
-Open nodes no longer present in Chrome: saved tabs close in place; unsaved stale tabs and stale groups are deleted with survivors spliced up to the nearest kept ancestor (`spliceOutDoomed`, one-hop loop); stale windows survive (promoted to `is_saved=1`) only when holding saved or textnote content. `resync` never touches `parent_id`, `order_by`, or `is_saved` of matched nodes.
+Open nodes no longer present in Chrome: saved tabs close in place; unsaved stale tabs and stale groups are deleted with survivors spliced up to the nearest kept ancestor (`spliceOutDoomed`: one DELETE under `splice_win`, so even a doomed window's surviving descendants splice out in place instead of cascading); stale windows survive (promoted to `is_saved=1`) only when holding saved or textnote content. `resync` never touches `parent_id`, `order_by`, or `is_saved` of matched nodes.
 
 ### auto action rules
-All `is_auto=1` rules are evaluated against the affected node when a tab is CREATED or its url/title changes (`applyAutoRules`) — `save_on_close` sets `is_saved=1` while the tab is still open, `add_tag`/`move`/`delete` act immediately. `onTabRemoved` does no rule matching — it just keeps saved nodes and deletes unsaved ones.
+All `is_auto=1` rules are evaluated against the affected node when a tab is CREATED or its url/title changes (the triggers queue it; settle runs `applyAutoRules` after the handler, so e.g. `onTabCreated`'s window auto-tags are already in place) — `save_on_close` sets `is_saved=1` while the tab is still open, `add_tag`/`move`/`delete` act immediately. `onTabRemoved` does no rule matching — it just keeps saved nodes and deletes unsaved ones.
 
 ## Message protocol (background.js ↔ tree.js)
 
@@ -220,8 +245,8 @@ All messages: `{ to: 'background', cmd, payload }` → response `{ ok, data }` o
 | `bulk_exec` | `{ sql }` | `{ rows }` |
 | `upsert_node` | `{ node }` | `{ id }` — inserts without `parent_id` land at the root level |
 | `import_nodes` | `{ nodes[] }` | `{ count }` — bulk insert in one savepoint; each node's `parent` is an index into `nodes` (parents first, null = root) |
-| `exec_raw` | `{ sql }` | multi-statement `db.exec` in one transaction (SQL import) |
-| `delete_node` | `{ id }` | `{ closeTabs }` — cascade-deletes all descendants + node_tag/win_auto_tag cleanup (recursive CTE); returns open tab chrome ids in the subtree for the sidebar to close |
+| `exec_raw` | `{ sql }` | multi-statement `db.exec` in one savepoint (SQL import) under `cascade` + `no_rules` with `defer_foreign_keys` (exports are `ORDER BY id`); rolls back with an error if `foreign_key_check` finds dangling references |
+| `delete_node` | `{ id }` | — deletes the node and all descendants (recursive CTE under `cascade`); settle closes their open tabs/windows before COMMIT |
 | `get_rows` | `{ ids[] }` | `{ rows }` — get_tree-shaped rows for those ids (patch fetch) |
 | `get_tree` | `{ rootId?, all? }` | `{ rows, stats? }` — sidebar rows (the columns the sidebar renders + `child_count`, `is_dup`, `tags` JSON array): children of `rootId` (null = root level), descending only into expanded nodes unless `all`; `stats` (`nodes`, `open_tabs`, `open_wins`) when no `rootId` |
 | `move_node` | `{ id, parent_id, order_by }` | TabSQL-side move: chrome-moves the tab and cascades open descendants |
@@ -260,7 +285,7 @@ All messages: `{ to: 'background', cmd, payload }` → response `{ ok, data }` o
 `parseSearchTerms(q)` in `js/common.js` splits a query into `[{field, value}]`. Field is null for bare terms. `buildSearchWhere(q)` in `bg-db.js` calls it and returns `{ where, params }` for a parameterized SQL WHERE clause. Supported field prefixes: `title`, `url`, `domain`, `note`, `label`, `tag`, `id` (`id:1,2,3` — exact id list; the SQL panel's ⧩ Filter button writes one from the last result's `id`/`node_id` column).
 
 ### updateBadge
-Called after every tab/window create/remove event and on boot. Queries the open tab count and sets `chrome.action.setBadgeText`.
+Called by settle whenever a trigger raised the `badge` signal (open tab inserted/deleted/opened/closed), and on boot. Queries the open tab count and sets `chrome.action.setBadgeText`.
 
 ### Popup geometry persistence
 `chrome.windows.onBoundsChanged` fires whenever the popup is moved or resized. If the changed window matches `popupWinId` in session storage, the new `width/height/left/top` values are written to the `config` table. `openOrFocusPopup` reads those four keys before calling `chrome.windows.create`.
@@ -279,7 +304,7 @@ const db = {
 `focusState` tracks `activeTabChromeIds` (one per open window) and `focusedWinChromeId`. `syncFocusState()` polls `chrome.windows.getAll` at boot and on manual refresh only (not every `load()`). `chrome.tabs.onActivated` and `chrome.windows.onFocusChanged` update state surgically. `applyFocusHighlights()` adds/removes `.focus-active` class. Configurable via `--focus-bg` CSS variable.
 
 ### Lazy-loaded tree
-The sidebar caches only visible rows: `load()` calls `get_tree` (expanded subtrees only), `render` merges `search` rows, and expanding a node (`toggleCollapsed` → `is_collapsed=0`; patch.js then fetches `get_tree {rootId}`) merges its subtree. `state.allNodes`/`nodeMap`/`childIndex` are that cache — never assume a node's descendants are loaded. Toggles/badges use `child_count`; deletes close tabs from `delete_node`'s `closeTabs`; drag-out markdown of a collapsed node uses a subtree prefetched on `mousedown` (`state.dragSubtree`); drop onto a collapsed parent appends at `child_count`.
+The sidebar caches only visible rows: `load()` calls `get_tree` (expanded subtrees only), `render` merges `search` rows, and expanding a node (`toggleCollapsed` → `is_collapsed=0`; patch.js then fetches `get_tree {rootId}`) merges its subtree. `state.allNodes`/`nodeMap`/`childIndex` are that cache — never assume a node's descendants are loaded. Toggles/badges use `child_count`; deletes close their tabs in the background (settle); drag-out markdown of a collapsed node uses a subtree prefetched on `mousedown` (`state.dragSubtree`); drop onto a collapsed parent appends at `child_count`.
 
 ### Duplicate URL indicator
 `is_dup` comes from SQL per row (indexed `EXISTS` on another node with the same url). Duplicate nodes show a colored circle (`.dup-dot`) prepended before the icon, colored `--dup-url`.
@@ -303,7 +328,7 @@ Only nodes with `note_text` emit a sibling `.note-row[data-note-for=id]` div (`n
 The `act-edit` handler surgically updates the note row DOM and `nodeMap[id].note_text` in place. `load()` is not called — avoids collapsing the tree.
 
 ### Incremental DOM (change push)
-The sidebar never reloads after its own mutations or on Chrome events. TEMP triggers (`installDirtyTracking` in bg-db.js) record into `dirty(id, removed)` every node whose rendered columns (`RENDERED_COLS`) change, plus old/new parents (child_count) and same-url rows whose `is_dup` flips; node_tag changes dirty the node; tag edits set `dirty_tags`. `withDb` drains them via `takeChanges()` right before COMMIT and, after commit, `onDbChanges` posts `{ changed, removed, stats }` to every `sidebar` port — or `{ reload }` when tags changed, >500 ids, or the commit failed. `applyChanges` (patch.js) serializes and merges pushes, fetches changed rows (`get_rows`), loads subtrees that just became expanded, then per affected rendered parent: removes rows, inserts new ones before the next kept sibling, replaces rows whose rendered signature changed (keeping an open note editor), and re-renders a whole child block when surviving siblings reorder. Search mode, `reload`, or an in-flight `load()` fall back to `scheduleRefresh`. So `toggleCollapsed` is just an `is_collapsed` update. Anything that changes rendered output must come from a `node` column in `RENDERED_COLS` or be covered by a trigger — otherwise the sidebar goes stale.
+The sidebar never reloads after its own mutations or on Chrome events. TEMP triggers (`DIRTY_SQL` in rules-sql.js) record into `dirty(id, removed)` every node whose rendered columns (the WHEN list of `tabsql_dirty_upd`) change, plus old/new parents (child_count) and same-url rows whose `is_dup` flips; node_tag changes dirty the node; tag edits set `dirty_tags`. `withDb` drains them via `takeChanges()` right before COMMIT and, after commit, `onDbChanges` posts `{ changed, removed, stats }` to every `sidebar` port — or `{ reload }` when tags changed, >500 ids, or the commit failed. `applyChanges` (patch.js) serializes and merges pushes, fetches changed rows (`get_rows`), loads subtrees that just became expanded, then per affected rendered parent: removes rows, inserts new ones before the next kept sibling, replaces rows whose rendered signature changed (keeping an open note editor), and re-renders a whole child block when surviving siblings reorder. Search mode, `reload`, or an in-flight `load()` fall back to `scheduleRefresh`. So `toggleCollapsed` is just an `is_collapsed` update. Anything that changes rendered output must come from a `node` column in `tabsql_dirty_upd`'s WHEN list or be covered by a trigger — otherwise the sidebar goes stale.
 
 ### scheduleRefresh
 Debounced `load()` (600ms, render.js) — the fallback path for patch.js and manual refresh.
@@ -324,6 +349,7 @@ Debounced `load()` (600ms, render.js) — the fallback path for patch.js and man
 - No comments unless the WHY is non-obvious
 - No confirmation dialogs on delete
 - No feature flags or backwards-compat shims
+- Data rules (splice, cascade, closes, order packing, domain, auto-rule queueing, tag cleanup) belong in triggers/FKs, not call sites — see Data rules; change SQL in `js/rules-sql.js` and cover it in `test/`
 - Prefer targeted DOM mutations over full re-renders when only one node changes
 - `escHtml()` is defined in tree.js
 - **Prefer SQL over JS logic** — when an operation can be expressed as a SQL query (SELECT, UPDATE, DELETE with subqueries, CTEs, recursive CTEs), do it in SQL rather than looping in JS. Use `node_tree` view for recursive ancestor/descendant queries instead of JS recursion.
@@ -341,7 +367,9 @@ Debounced `load()` (600ms, render.js) — the fallback path for patch.js and man
 - Bash sandbox is broken in this environment (bwrap fails: `Can't mount tmpfs on .../.aws`) — use Read/Edit/Write tools directly; ask the user to run shell commands
 - wa-sqlite WASM requires `'wasm-unsafe-eval'` in the extension's CSP (already in manifest.json)
 - The code assumes the bundled SQLite supports window functions (≥3.25) and `RETURNING` (≥3.35)
-- SQLite gotcha: correlated subqueries in an UPDATE see rows the same statement already modified — snapshot ranks into a temp table first (see `renumberOrderBy`)
+- SQLite gotcha: correlated subqueries in an UPDATE see rows the same statement already modified — snapshot ranks into a temp table first (see `SETTLE_ORDER_SQL`)
+- SQLite trigger bodies: DML targets can't be schema-qualified (`DELETE FROM node`, not `main.node`; SELECTs may qualify); `WITH RECURSIVE` works inside subqueries but not as a top-level WITH on DML; `RAISE()` message must be a literal in the SQLite the tests run (3.46)
+- `PRAGMA foreign_keys` only takes effect outside a transaction (set in `_initDb` before BEGIN; `bulk_exec` can't turn it off). `PRAGMA defer_foreign_keys=ON` works inside one and resets at COMMIT
 - `sqlQuery`/`sqlRun` params are EITHER a positional array or an all-named object keyed with the prefix (`{':name': v}`) — never mix `?` with named params in one statement. Only the first statement of the SQL runs; use `sqlExec` for multi-statement scripts (not cached, no params)
 - Service workers are terminated by Chrome when idle and restart on next event — `initialize()` must be idempotent; a `chrome.storage.session` marker distinguishes SW restarts (chrome_ids valid) from browser restarts (all chrome_ids invalid, nulled before resync)
 - Storage is wa-sqlite + `IDBMirrorVFS` (IndexedDB database `tabsql-mirror`): the DB lives in memory and each commit writes only changed pages; `PRAGMA synchronous=normal` doesn't wait for that write, `locking_mode=exclusive`, `temp_store=memory`. Every SQL helper is async. ALL DB access must run inside `withDb(fn)` — message handler, `guard`ed Chrome listeners, `initialize`, `scheduleAdoption`, `queueWindowPositions`, bg-popup. It serializes entry points (cached statements and TEMP tables are shared, and awaits would otherwise interleave them) and wraps each in BEGIN/COMMIT, so one handler = one IndexedDB write; partial work commits even when the handler throws. Never call `withDb` from inside an entry point (deadlock) — nested atomicity uses `inTransaction` (SAVEPOINT). Consequences: statements that can't run in a transaction (`VACUUM`, user `BEGIN`/`COMMIT`) fail in `bulk_exec`; Chrome events arriving while a handler awaits Chrome queue behind it. On first boot with an empty mirror DB, `importLegacy` copies the sql.js-era image (IndexedDB `tabsql`/`db`/`main`) once; that old database is left in place as a backup.

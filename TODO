@@ -1,12 +1,189 @@
-after a computer restart, chrome can restore all the previously opened tabs and windows. When that happens I want the resync to find the previously opened tabs that correspond to the tabs that are now opened in Chrome. I dont want to lose the old tab's placement in the tree so new windows tabs might need to be used in place of the older tabs. since a restore can happen after initialization, when new tabs are added, we may need to see if the new tabs/windows are already present and roughly in the right place. I want best effort, but err on the side of duplication. 
-I prefer SQL over JS, so the backend loops I would like to replace with SQL statements. Batch operations with RETURNING clauses should be the norm. where multiple statements are excuted in sequence, put them in the same sqlExec call. I prefer dense code that is terse. SQL helps with that. If a snipet of code is complicated enough to warrent a comment, keep all comments for the function together to explain the high level all at once.
-I also prefer a functional style over imperative, so when there is an oppertunity to refactor something to be more functional, please do so.
-once a tab is saved, it sould stay saved unless manually closed. because of this, the `save on close` action rule should trigger whenever a tab is added or refreshed and just set the saved status at that time. The frontend should have a way to display that a tab is saved, probably with a default green circle prepending the node, like the defauld red circle for duplicates. dont forget to add the color to the configuration. I think this might be working, but I want it doublechecked and refactored to be SQL driven.
-the `move to window` action should move to a named window using the node_text. If such a window does not exist, one must be made. Once made, the window node should be saved, but not the chilren (at least not by default). 
-The delete action rule should also close the tab. verify this while you are refactoring.
-the action config layout isn't lined up very well, can you make it look prettier while maintaining the general aesthetic.
-While you refactor the codebase, try to find any bugs or inconsistentcies. In particular, I am worried about the node structure. We have 2 competing trees that need to be kept in sync: the chrome view of active tabs/windows/groups, and the TabSQL view of active and saved tabs/windows/groups. for example, when a node in the TabSQL view is moved, it and all its decendents must be moved in the chrome state (ie, the referer relatoinships should be maintained as much as possible). If a node is moved in the Chrome view, its descendence should not be moved and instead reassigned to the moved node's parent (their order_by would also need to be updated - I also want order_by maintained at each level, that is, WHERE parent_id is the same). 
+# Task: move TabSQL's data rules into SQLite triggers + a post-statement settle step
 
+You are implementing a design worked out with the user. Read `CLAUDE.md` first (schema, sync contract, `withDb`, change feed). Repo is at master (HEAD ee9101f at time of writing). Work directly on master: NO branches, NO commits (leave changes uncommitted for review). Follow CLAUDE.md conventions (prefer SQL over JS, no backcompat shims, comments only for non-obvious WHY). Update CLAUDE.md to match when done.
 
-All node_types need to be visible in the tree view. Right now, the Sessions are not. 
+Environment limits: you cannot drive Chrome. Prototype and test all trigger/SQL logic with Python's stdlib `sqlite3` (check `sqlite3.sqlite_version` >= 3.35; wa-sqlite 1.2.0 bundles a recent SQLite). The harness is a deliverable, not scratch: it lives in a new `test/` directory in the repo and must be reusable for future schema/trigger work (see "Test harness" below). Throwaway experiments go in `$TMPDIR`/the scratchpad. Finish with a manual Chrome test checklist for the user.
 
+## Test harness (deliverable, `test/`)
+
+- Stdlib only (`python3 -m unittest discover -s test`); no pip/npm installs (network may be unavailable).
+- Test the SQL that ships, not a copy. Move the schema DDL, TEMP-trigger DDL and settle SQL into one JS module of plain template-string constants (e.g. `js/rules-sql.js`, imported by `bg-db.js`), and have `test/harness.py` extract those constants (small, documented parser of the `export const NAME = \`...\`` form, or shell out to `node` if available) so the two cannot drift. If `applySchema` has JS-interpolated bits (e.g. `RENDERED_COLS`), export the resulting SQL from the module too.
+- `test/harness.py` provides: `new_db()` (in-memory connection with `PRAGMA foreign_keys=ON`, real schema + views + all triggers + TEMP queue tables), tree builders (`mk(db, type, parent, order_by, **cols) -> id`, `tree(db, spec)`), `children(db, parent)` / `dump(db)` pretty-printers, a Python port of `withDb`'s settle loop operating on the same SQL (Chrome calls replaced by recording stubs so tests can assert on closed/ungrouped ids and badge calls), and helpers `with_flag(db, key)` / `run_handler(db, fn)` that mimic BEGIN, fn, settle, purge, COMMIT including the throw path.
+- Test modules by topic (`test_splice.py`, `test_cascade.py`, `test_order.py`, `test_guards.py`, `test_fk.py`, `test_close.py`, `test_domain.py`, `test_rules_queue.py`), plus `test/README.md` (how to run, how to add a case).
+- Document the harness in CLAUDE.md's file map.
+
+## Goal
+
+Raw SQL typed in the SQL panel (`bulk_exec`) should obey the same data rules as the extension's own handlers. Today rules live in JS call sites; move them to triggers. Triggers do cheap per-row work and push into TEMP queue tables; `withDb` drains the queues after the handler/statement but BEFORE COMMIT ("settle"), including Chrome side effects.
+
+## Decisions already made (do not re-litigate)
+
+1. TEMP triggers and TEMP tables (not persistent). Install in `_initDb` next to `installDirtyTracking()`. Persistent triggers can't reference temp tables, and temp storage avoids extra IndexedDB page writes per commit.
+2. Default behaviour on node DELETE: **splice** (children move to the deleted node's parent). **Cascade** (no splice) is opt-in via a flag row in TEMP table `ctl(k TEXT PRIMARY KEY)`; triggers test `NOT EXISTS (SELECT 1 FROM temp.ctl WHERE k=...)`.
+3. Deleting a **win** node (open or closed) always **cascades** to all its descendants (so the save mechanic isn't broken). Implemented in a BEFORE DELETE trigger on win nodes. Use a separate ctl key (e.g. `cascade_inner`) set/cleared inside the trigger body so the nested delete doesn't also fire the splice trigger and so you don't clobber a caller's `cascade` flag. Splice trigger must be skipped for win nodes.
+4. Deleting an open tab/win node closes the real Chrome tab/window (settler, below). Delete-triggered only; do NOT close on UPDATE of `is_open`/`chrome_id` (restart id-reuse hazard: `initialize()` NULLs all chrome_ids).
+5. Foreign keys: use FKs wherever they work, triggers only where FKs can't express the rule (see FK section).
+6. No `INSERT OR REPLACE` into `node` anywhere (it bypasses DELETE triggers). Use SQLite UPSERT: `INSERT ... ON CONFLICT(id) DO UPDATE SET col=excluded.col, ...` (user's "ON DUPLICATE KEY UPDATE" == SQLite's ON CONFLICT DO UPDATE).
+7. Cycle guard raises a clear error message via `RAISE(ABORT, '...')`; errors already surface in the SQL panel result area (verify how `bulk_exec` errors reach `js/sql-panel.js` and that a RAISE message is shown verbatim).
+8. Everything ships in one go. Phases below are an implementation order, not separate deliverables.
+
+## Infrastructure
+
+TEMP tables (create in a new `installRuleTriggers()`; all idempotent):
+
+- `ctl(k PRIMARY KEY)`: flags and one-shot signals. Flag keys: `cascade`, `cascade_inner`, `renumbering`, `no_close`, `no_rules`, `rules_running`. Signal key: `badge` (set via `INSERT OR IGNORE` by triggers when the open-tab count may have changed; consumed and deleted by `settleBadge`; included in the `pending` view below, unlike the flags).
+- `q_ord(pid INTEGER)` + unique index (root level = NULL parent; make sure NULL is representable and de-duplicated, e.g. plain nullable column with `CREATE UNIQUE INDEX ... ON q_ord(IFNULL(pid,-1))`, or a sentinel).
+- `splice_key(id INTEGER PRIMARY KEY, to_parent INTEGER, k TEXT NOT NULL)`.
+- `q_close(node_type TEXT, chrome_id INTEGER)`.
+- `q_ungroup(chrome_id INTEGER)`.
+- `q_rules(id INTEGER PRIMARY KEY)`.
+- `tmp_ord(id, ob, rk)` persistent scratch for renumbering (use `DELETE FROM`, don't DROP/CREATE each time).
+- TEMP view `pending(k)`: the single source of "what work is left", derived from the queues so it cannot drift from them (do NOT add per-queue flags to `ctl`; the queue tables stay the only state, and `ctl` keeps only behaviour flags and the payload-less `badge` signal):
+  ```sql
+  CREATE TEMP VIEW pending AS
+    SELECT 'ord'     AS k WHERE EXISTS (SELECT 1 FROM q_ord)
+    UNION ALL SELECT 'close'   WHERE EXISTS (SELECT 1 FROM q_close)
+    UNION ALL SELECT 'ungroup' WHERE EXISTS (SELECT 1 FROM q_ungroup)
+    UNION ALL SELECT 'rules'   WHERE EXISTS (SELECT 1 FROM q_rules)
+    UNION ALL SELECT 'badge'   WHERE EXISTS (SELECT 1 FROM ctl WHERE k = 'badge');
+  ```
+  `close` and `ungroup` may share one settler (`settleClose`); dispatch by key so duplicates collapse. The point of the view is one wasm round trip per settle pass instead of one per queue.
+
+`withDb` (js/bg-db.js) new flow in the `finally`, BEFORE `takeChanges()`:
+
+```
+settle():
+  loop up to ~5 passes:
+    keys = SELECT k FROM pending        // one query per pass; stop when empty
+    if empty: break
+    run the settlers for the keys present, in this order:
+      'ord'            -> settleOrder()   // renumber parents in q_ord (sets ctl 'renumbering' so its own UPDATEs don't re-mark)
+      'close'/'ungroup'-> settleClose()   // Chrome closes/ungroups
+      'rules'          -> settleRules()   // applyAutoRules per queued id (ctl 'rules_running' guards re-enqueue)
+      'badge'          -> settleBadge()   // updateBadge(), then delete that ctl key
+  always (even if a settler threw; own try/catch so it can't skip COMMIT):
+    DELETE FROM every q_* and splice_key and ctl
+```
+If the pass cap is hit with `pending` still non-empty, `console.error` it (that indicates a trigger/settler feedback loop) before the unconditional purge.
+Each settler in try/catch + console.error. Wrap Chrome calls in a ~3s timeout (the DB queue is held while they run). Rollbacks/savepoint rollbacks revert TEMP table state automatically; keep it that way. Leftover queue rows must never survive a transaction (stale `q_close` after a SW restart could close the wrong tab, since Chrome reuses ids). Also purge all of these in `_initDb`.
+
+## Triggers
+
+### 1. Splice on delete (BEFORE DELETE ON main.node)
+WHEN not (`cascade` or `cascade_inner`) AND `OLD.node_type != 'win'` AND the row has children (`EXISTS (SELECT 1 FROM main.node WHERE parent_id = OLD.id)`, so leaf deletes cost one index probe).
+
+It must NOT write fractional order_by (a prior draft did and it provably misorders nested deletes: deleting A then its child B, B's child C lands after B's later sibling). Instead record a path sort key per spliced child, then reparent:
+
+```
+-- segment encoding (fractions allowed: move_node / chromeReparentTab write order_by - 0.5 before renumbering; negatives shift by 1e9)
+seg(x) = printf('%018.6f', x + 1e9)
+
+INSERT OR REPLACE INTO splice_key            -- (splice_key is a TEMP scratch table; REPLACE is fine here)
+SELECT c.id,
+       (SELECT parent_id FROM main.node WHERE id = OLD.id),
+       COALESCE((SELECT k FROM splice_key WHERE id = OLD.id
+                   AND to_parent IS (SELECT parent_id FROM main.node WHERE id = OLD.id)),
+                seg(OLD.order_by))              -- deleted node's own key (may itself be a spliced key)
+       || '/' ||
+       COALESCE((SELECT k FROM splice_key WHERE id = c.id AND to_parent IS c.parent_id),
+                seg(c.order_by))                -- child's key if it was spliced into OLD earlier this txn
+FROM main.node c WHERE c.parent_id = OLD.id;
+
+UPDATE main.node SET parent_id = (SELECT parent_id FROM main.node WHERE id = OLD.id) WHERE parent_id = OLD.id;
+```
+(The parent lookup is a re-read of the CURRENT parent, not `OLD.parent_id`, so chains of doomed ancestors converge on the nearest survivor in any deletion order. Verify in the prototype that OLD/the subselect see rows modified by earlier trigger firings in the same statement.) A key is valid only while its `to_parent` equals the node's current `parent_id`; any later move overrides it.
+
+For deleted open **group** nodes (non-cascade): also `INSERT INTO q_ungroup` the chrome_ids of open tab children, so Chrome matches the tree.
+
+### 2. Window cascade (BEFORE DELETE ON main.node WHEN OLD.node_type='win' AND NOT cascade)
+Body: set `cascade_inner`; `DELETE FROM main.node WHERE id IN (<all descendants of OLD.id>)`; clear `cascade_inner`. Descendant enumeration needs a recursive CTE: test whether `WITH RECURSIVE` is accepted inside a subquery in a trigger body (top-level WITH on DML in triggers is not allowed; a subquery WITH should parse, unverified). Fallback: a TEMP recursive view parameterised by a `ctl` value. Verify with `recursive_triggers` OFF (default, leave it OFF): the nested DELETE must still fire the AFTER DELETE triggers (q_close, dirty tracking, FK actions) for every descendant; it won't re-fire the win trigger itself, which is fine since the nested statement covers the whole subtree including nested wins.
+
+### 3. Delete side effects (AFTER DELETE ON main.node)
+- `INSERT INTO q_close` for `OLD.is_open=1 AND OLD.chrome_id IS NOT NULL AND OLD.node_type IN ('tab','win')`, unless `no_close` set. NOT suppressed by `cascade`.
+- Mark `q_ord` with `OLD.parent_id`.
+- `INSERT OR IGNORE INTO ctl VALUES('badge')` if `OLD.is_open`. Same for AFTER INSERT with `NEW.is_open`, and AFTER UPDATE OF is_open, node_type (when it changes).
+- (node_tag / win_auto_tag cleanup is done by FK ON DELETE CASCADE, below, not triggers.)
+
+### 4. Order packing marks (AFTER INSERT / AFTER UPDATE OF parent_id, order_by ON main.node)
+Mark `q_ord` with old/new parent unless `renumbering` is set. Optimisation: on INSERT mark only if `NEW.order_by != (SELECT COUNT(*) FROM main.node WHERE parent_id IS NEW.parent_id) - 1` (append-packed inserts, which every Chrome tab-create does, then cost nothing). Same idea for deleting the last sibling. Chrome-driven bulk paths (resync) already call `renumberOrderBy()`; keep it working.
+
+Settler (single pass, one window function; `LEFT JOIN` + `COALESCE` replaces any UNION of spliced/unaffected rows):
+```
+INSERT INTO tmp_ord
+SELECT n.id, n.order_by,
+       ROW_NUMBER() OVER (PARTITION BY n.parent_id
+         ORDER BY COALESCE(k.k, seg(n.order_by)), n.id) - 1
+FROM main.node n
+LEFT JOIN splice_key k ON k.id = n.id AND k.to_parent IS n.parent_id
+WHERE n.parent_id IN (SELECT pid FROM q_ord)
+   OR (n.parent_id IS NULL AND EXISTS (SELECT 1 FROM q_ord WHERE pid IS NULL));
+UPDATE node SET order_by = (SELECT rk FROM tmp_ord WHERE tmp_ord.id = node.id)
+ WHERE id IN (SELECT id FROM tmp_ord WHERE ob IS NOT rk);
+-- then clear tmp_ord, splice_key, q_ord
+```
+Keep the materialised `tmp_ord` (an UPDATE...FROM over a window subquery can stream and see its own writes; see the CLAUDE.md gotcha). Fold the same ORDER BY into `renumberOrderBy(parentIds)` so explicit mid-handler calls (which stay, because handlers read order_by/DFS paths before commit) honour splice keys too; after settle they're no-ops. The DFS-path queries that do `printf('%08d', order_by)` (getRecursiveOpenChildren, chromeMoveIntoWin, move rule, `get_tree`-adjacent code in background.js/bg-rules.js/bg-db.js) truncate fractions; switch them to the same `seg()` encoding if they can run on unrenumbered data, otherwise leave and note why.
+
+### 5. Cycle / validity guards (RAISE(ABORT, 'clear message'))
+- BEFORE INSERT/UPDATE OF parent_id: abort if `NEW.parent_id` = `NEW.id` or `NEW.parent_id` is a descendant of `NEW.id`. Message names both ids, e.g. `'TabSQL: cannot move node 12 under 57: 57 is a descendant of 12 (would create a cycle)'`. FKs cannot catch cycles. Needs an ancestor walk: same CTE-in-trigger question as above; fallback a recursive TEMP view `node_ancestors(id, anc)` (check the optimizer doesn't materialise the whole closure per call; if it does, parameterise through ctl).
+- BEFORE INSERT/UPDATE OF node_type: abort with a clear message unless in ('win','tab','group','textnote','split'). (A CHECK constraint would need a full rebuild of `node` with its views/triggers; not worth it.)
+- Do NOT write a dangling-parent trigger; FK covers it.
+
+### 6. `domain` from `url`
+AFTER INSERT / AFTER UPDATE OF url: set `domain` from `url` in SQL (strip scheme up to `://`, cut at first `/ ? #`, strip `userinfo@`, strip `:port` (not inside `[ipv6]`), lowercase; empty/NULL for urls with no authority like `about:blank`/`file:///`... match JS `extractDomain` in `js/common.js`/`bg-db.js`). Before deleting the JS `extractDomain` callers, diff SQL vs JS over every url form you can find in the repo/tests and any sample data; document differences. Respect an explicitly supplied `domain` only if that is what current `upsert_node` does (`'domain' in node`).
+
+### 7. Auto rules queue
+AFTER INSERT WHEN `NEW.node_type='tab'`, and AFTER UPDATE OF url, title WHEN node_type='tab' AND (url or title changed): `INSERT OR IGNORE INTO q_rules`, unless `no_rules` or `rules_running`. Settler calls `applyAutoRules(id)` for each queued id (skip ids that no longer exist), under `rules_running`. Remove the now-redundant explicit `applyAutoRules` calls in `bg-sync.js` handlers (onTabCreated, update/refresh path) — audit every call site first and preserve ordering (win_auto_tag tags are inserted by the handler BEFORE rules run; settle runs after the handler body so that holds). Set `no_rules` for `import_nodes`, SQL import (`exec_raw`), and resync/adoption bulk inserts so imports/restores behave exactly as today; plain `bulk_exec` gets rules. `invalidateAutoRules()` stays as is (or becomes a trigger on `action_rule`, your call; keep the existing non-SELECT hook either way).
+
+### 8. Chrome-state normaliser (optional, only if cheap)
+AFTER UPDATE: `is_open=0` ⇒ `chrome_id` NULL. Skip if it interacts badly with `mergeWindow`/graft paths.
+
+## Foreign keys
+
+- `node.parent_id` is already declared `REFERENCES node(id)`; foreign keys are simply OFF. Run `PRAGMA foreign_keys=ON` on the connection BEFORE any `BEGIN` (it's a no-op inside a transaction) — in `_initDb` next to the other PRAGMAs. Keep the node→node FK as NO ACTION (default): the splice trigger runs BEFORE DELETE so children are already moved when the check happens; cascade deletes are single statements, so statement-end checking passes.
+- Rebuild `node_tag` and `win_auto_tag` (small tables) in `applySchema` with `FOREIGN KEY ... REFERENCES node(id) ON DELETE CASCADE` and `REFERENCES tag(id) ON DELETE CASCADE`; migrate existing rows (drop orphans). Delete the manual `DELETE FROM node_tag/win_auto_tag` statements that exist solely to clean up after node/tag deletes (`delete_tag` handler in background.js, spliceOutDoomed, delete rule, mergeWindow, onTabRemoved, move-merge, etc.). FK actions fire triggers, so the existing `dirty_node_tag_del` still works — verify.
+- Before enabling, run `PRAGMA foreign_key_check` once in the migration and repair legacy orphans (dangling `node.parent_id` → NULL, orphan tag rows → delete); enabling the pragma doesn't validate existing rows.
+- Import ordering: the SQL export is `ORDER BY id`, so a child can precede its parent. In `exec_raw` (and any import transaction) run `PRAGMA defer_foreign_keys=ON` (valid inside a transaction; auto-resets at commit). `import_nodes` inserts parents first and is fine.
+- FKs give the generic "FOREIGN KEY constraint failed"; acceptable for dangling parents. Cycles and node_type use triggers (above) precisely because FK/CHECK can't do them with a clear message.
+
+## Call-site migration (line numbers approximate, at ee9101f)
+
+Remove manual reparent/tag-cleanup, rely on triggers/FKs, and set flags where needed:
+
+- `js/bg-sync.js` `spliceOutDoomed` (≈20): drop the `do...while(rowsModified())` hop loop and the manual tag deletes; keep as `DELETE FROM node WHERE id IN tmp_doomed` + drop temp table. Callers (graftTabs ≈43, resync stale cleanup, dedupe, window removal) set `no_close` where the Chrome object is already gone or was rebound (the settler also drops any `q_close` row whose `(node_type, chrome_id)` is claimed by a surviving node, which is the safety net for graftTabs strays, mergeWindow live merge, adoption, move-merge).
+- `onTabRemoved` (≈695): delete the manual `UPDATE ... SET parent_id` splice + tag delete; keep `no_close`. Keep `renumberOrderBy` calls only where later reads in the handler need packed order.
+- `onTabGroupRemoved` (≈792): same; `no_close` (also covers q_ungroup).
+- `onWindowRemoved` and any Chrome-driven window delete (read them): with window deletes now cascading, audit that no path deletes a win node while expecting its children to survive. Where one does (e.g. folding/merging), reparent the children first (as `mergeWindow` already does at ≈510) or use another approach; list every such site in your report.
+- `mergeWindow` (≈510-516): fine (children reparented before delete); drop redundant tag deletes.
+- `background.js` `delete_node` (≈67): set `cascade`; keep the recursive `tmp_doomed` delete; STOP returning `closeTabs` (the close settler now does it) and remove the sidebar close loop in `js/events.js` (≈142-143). Update the message-protocol table in CLAUDE.md. Keep the `delete_node` return shape otherwise unchanged unless nothing uses it.
+- `js/bg-rules.js` delete rule (≈140): set `cascade`; remove its own `chrome.windows.remove`/tab-close loop in favour of the settler (read the rest of that function, ≈150+, for the tab close part). Move-merge (≈210-220): rows have `chrome_id` NULLed first; remove the redundant tag deletes.
+- `background.js` `exec_raw` / `bulk_exec` (≈152, ≈281): after non-SELECT statements verify the TEMP triggers still exist (`SELECT COUNT(*) FROM sqlite_temp_master WHERE type='trigger' AND name LIKE 'tabsql\_%' ESCAPE '\'` vs expected; name all new triggers with a common prefix) and re-run `installRuleTriggers()` if not (e.g. `DROP TABLE node` in an import drops them). `exec_raw`/import sets `cascade` + `no_rules` + `defer_foreign_keys`.
+- `js/config.js` `exportSQL` (≈315): replace `INSERT OR REPLACE` with `INSERT ... ON CONFLICT(id) DO UPDATE SET ...` (all columns except id). The `(node_type, chrome_id)` unique index is a different constraint and a conflict target covers only one, so exported live state would now raise instead of silently displacing a row; make import/export write `chrome_id=NULL, is_open=0` for the imported rows (check what the TabOutliner importer and `import_nodes` do for the same reason). Grep for every other `OR REPLACE` touching node.
+- `session` migration at ≈442 in `applySchema` runs with FKs on at that point; ensure it still works (it reparents before deleting).
+- The `get_schema` handler / SQL editor completion should keep working; TEMP objects shouldn't show up as user tables (check `sqlite_temp_master` isn't included).
+
+## Settlers: close details
+
+`settleClose`: first `DELETE FROM q_close WHERE EXISTS (SELECT 1 FROM node n WHERE n.node_type = q_close.node_type AND n.chrome_id = q_close.chrome_id)` (survivor claims the Chrome id: don't close). Then `chrome.windows.remove` for win rows, then `chrome.tabs.remove` for tab rows (ignore errors: already-gone objects), then `chrome.tabs.ungroup` for `q_ungroup`. Rows are already deleted when Chrome is called, so the resulting events find no node and no-op (same as the current delete rule). Do not touch Chrome from triggers.
+
+## Verification you must do
+
+Implement these as unittest cases in the `test/` harness above (real schema + triggers via the shared SQL module, Python port of the settle loop). All must pass. Cover at least:
+1. Splice: leaf, single child, multi-child, nested chain deleted parent-first, child-first, interleaved; root-level node with children; siblings ordering after renumber equals expected in-order flattening. Include the failing case from the notes above (A→{B, B'}, B→{C with order 5}) in both deletion orders.
+2. Win delete cascades through nested groups/tabs and nested wins; q_close receives all open tab/win rows; splice trigger does not fire for those nested deletes; `recursive_triggers` stays OFF.
+3. `cascade` flag set ⇒ no splice, no reorder churn; flag cleared in `finally` even when the handler throws; TEMP state reverted by ROLLBACK and by savepoint rollback.
+4. Cycle guard messages (self-parent, descendant parent) and node_type guard; legit moves still pass; FK rejects a dangling `parent_id`; FK cascades node_tag/win_auto_tag and the dirty triggers still fire.
+5. Fractional `order_by` inputs (`x - 0.5`) renumber correctly; negative order_by; NULL parent partition.
+6. `domain` parity with the JS implementation.
+7. q_close safety net: rebinding a chrome_id to a surviving node before settle drops the queue row.
+8. `pending` view: empty after a clean settle; lists exactly the non-empty queues (and `badge`); behaviour flags in `ctl` never appear; the harness's settle loop drives off it, and a deliberately re-enqueuing settler trips the pass cap and still purges.
+9. Cost sanity: deleting a leaf, and 10k-row cascade, do not blow up (explain query plans use `idx_parent_order`).
+
+Then review all JS edits for stale references (`closeTabs`, removed helpers), run a syntax check (`node --check` on each changed module if node exists), and re-read CLAUDE.md for statements you made false.
+
+## Out of scope (state in CLAUDE.md as known limits of raw SQL)
+
+Raw `UPDATE`s on open rows are DB-only: `parent_id`/`order_by` don't move tabs in the strip, `url` doesn't navigate, `is_pinned`/`is_collapsed`/`color_active` don't update live objects, `is_open`/`chrome_id` edits aren't reconciled. Raw `INSERT` without `order_by` defaults to 0 (sorts first; tie by id). Raw edits to `config`/`tag`/`quick_query` aren't pushed to the sidebar.
+
+## Report back with
+
+Files changed (including the `test/` harness and how to run it, with the pass count); every delete site and how it's now handled (esp. any window delete that relied on splice); anything in this spec that proved false in the prototype and what you did instead; the manual Chrome test checklist for the user (delete open tab/window/group in SQL panel, cascade of a saved window, rename/move chains, restart + adopt, import/export round trip); open risks.

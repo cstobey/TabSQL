@@ -130,21 +130,11 @@ treeEl.addEventListener('click', async e => {
     return;
   }
 
+  // Deletes the subtree; the background closes its open tabs/windows before committing
   if (btn.classList.contains('act-del')) {
-    await deleteSubtree(n);
+    await db.deleteNode(n.id);
   }
 });
-
-// Deleting always closes the Chrome side of the subtree too. Rows are deleted first
-// so the resulting Chrome events find nothing; tabs close before the window so an
-// emptied window closes itself and the windows.remove is just a fallback.
-async function deleteSubtree(n) {
-  const { closeTabs = [] } = await db.deleteNode(n.id) ?? {};
-  if (closeTabs.length) { try { await chrome.tabs.remove(closeTabs); } catch {} }
-  if (n.node_type === 'win' && n.is_open && n.chrome_id) {
-    try { await chrome.windows.remove(n.chrome_id); } catch {}
-  }
-}
 
 // ── Hover: shared action toolbar + lazy date tooltip ─────────────────────────
 
@@ -212,7 +202,7 @@ ctx.addEventListener('click', async e => {
   } else if (action === 'toggle-saved') {
     await db.upsertNode({ id: state.selected, is_saved: n.is_saved ? 0 : 1 });
   } else if (action === 'delete') {
-    await deleteSubtree(n);
+    await db.deleteNode(n.id);
   }
 });
 

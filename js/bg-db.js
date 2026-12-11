@@ -3,6 +3,10 @@ import SQLiteESMFactory from '../lib/wa-sqlite/dist/wa-sqlite-async.mjs';
 import * as SQLite from '../lib/wa-sqlite/src/sqlite-api.js';
 import { IDBMirrorVFS } from '../lib/wa-sqlite/src/examples/IDBMirrorVFS.js';
 import { MemoryVFS } from '../lib/wa-sqlite/src/examples/MemoryVFS.js';
+import {
+  SCHEMA_SQL, SESSION_MIGRATION_SQL, FK_MIGRATION_SQL, INDEX_SQL, NODE_TOUCH_SQL, DIRTY_SQL,
+  RULES_TEMP_SQL, RULE_TRIGGERS_SQL, SETTLE_ORDER_SQL, CLOSE_PRUNE_SQL, PURGE_SQL, seg,
+} from './rules-sql.js';
 
 export const DEFAULT_QUICK_QUERIES = [
   { label: 'Node counts',    sql: `SELECT node_type, COUNT(*) c FROM node GROUP BY node_type ORDER BY c DESC` },
@@ -39,66 +43,38 @@ async function _initDb() {
   sqlite3 = SQLite.Factory(module);
   sqlite3.vfs_register(await IDBMirrorVFS.create('tabsql-mirror', module), true);
   db = await sqlite3.open_v2('tabsql.db');
-  await sqlExec(`PRAGMA locking_mode=exclusive; PRAGMA synchronous=normal; PRAGMA temp_store=memory;`);
+  // foreign_keys is a no-op inside a transaction, so it must precede every BEGIN
+  await sqlExec(`PRAGMA locking_mode=exclusive; PRAGMA synchronous=normal; PRAGMA temp_store=memory;
+                 PRAGMA foreign_keys=ON;`);
   const fresh = !(await sqlQuery(`SELECT 1 FROM sqlite_master WHERE name='node'`)).length;
   await sqlExec('BEGIN');
   try {
+    // legacy rows arrive in rowid order (children may precede parents); applySchema
+    // repairs any dangling references before COMMIT checks them
+    await sqlExec('PRAGMA defer_foreign_keys=ON');
     if (fresh) await importLegacy(module);
     await applySchema();
   } finally { await sqlExec('COMMIT'); }
-  await installDirtyTracking();
+  await installRuleTriggers();
 }
 
-// ── Change feed for the sidebar ──────────────────────────────────────────────
-// Connection-local TEMP triggers record which node rows the sidebar must re-read:
-// rows whose rendered columns changed, parents whose child_count changed, and rows
-// whose is_dup flipped (a url's count crossing 1↔2). Tag renames/recolors set a flag
-// instead (every chip of that tag changes). withDb drains this before COMMIT.
-const RENDERED_COLS = ['parent_id', 'order_by', 'node_type', 'is_collapsed', 'is_open', 'is_saved',
-  'is_pinned', 'chrome_id', 'title', 'url', 'favicon_url', 'note_text', 'relicons', 'updated_at'];
+// ── TEMP objects: change feed + data rules (js/rules-sql.js) ─────────────────
+const TEMP_SQL = DIRTY_SQL + RULES_TEMP_SQL + RULE_TRIGGERS_SQL;
+const TEMP_NAMES = JSON.stringify(
+  [...TEMP_SQL.matchAll(/CREATE TEMP (?:TABLE|VIEW|TRIGGER) IF NOT EXISTS (\w+)/g)].map(m => m[1]));
 const MAX_PUSH_IDS = 500;
 
-async function installDirtyTracking() {
-  await sqlExec(`
-    CREATE TEMP TABLE IF NOT EXISTS dirty (id INTEGER PRIMARY KEY, removed INTEGER NOT NULL);
-    CREATE TEMP TABLE IF NOT EXISTS dirty_tags (k INTEGER PRIMARY KEY);
+async function installRuleTriggers() {
+  await sqlExec(TEMP_SQL);
+  await sqlExec(PURGE_SQL);
+}
 
-    CREATE TEMP TRIGGER IF NOT EXISTS dirty_node_ins AFTER INSERT ON main.node BEGIN
-      INSERT OR REPLACE INTO dirty VALUES (NEW.id, 0);
-      INSERT OR IGNORE INTO dirty SELECT NEW.parent_id, 0 WHERE NEW.parent_id IS NOT NULL;
-      INSERT OR IGNORE INTO dirty SELECT id, 0 FROM main.node
-        WHERE url = NEW.url AND (SELECT COUNT(*) FROM main.node WHERE url = NEW.url) = 2;
-    END;
-
-    CREATE TEMP TRIGGER IF NOT EXISTS dirty_node_del AFTER DELETE ON main.node BEGIN
-      INSERT OR REPLACE INTO dirty VALUES (OLD.id, 1);
-      INSERT OR IGNORE INTO dirty SELECT OLD.parent_id, 0 WHERE OLD.parent_id IS NOT NULL;
-      INSERT OR IGNORE INTO dirty SELECT id, 0 FROM main.node
-        WHERE url = OLD.url AND (SELECT COUNT(*) FROM main.node WHERE url = OLD.url) = 1;
-    END;
-
-    CREATE TEMP TRIGGER IF NOT EXISTS dirty_node_upd AFTER UPDATE ON main.node
-    WHEN ${RENDERED_COLS.map(c => `NEW.${c} IS NOT OLD.${c}`).join(' OR ')}
-    BEGIN
-      INSERT OR IGNORE INTO dirty VALUES (NEW.id, 0);
-      INSERT OR IGNORE INTO dirty SELECT p, 0 FROM (SELECT OLD.parent_id p UNION SELECT NEW.parent_id)
-        WHERE p IS NOT NULL AND OLD.parent_id IS NOT NEW.parent_id;
-      INSERT OR IGNORE INTO dirty SELECT id, 0 FROM main.node
-        WHERE OLD.url IS NOT NEW.url AND url = OLD.url AND (SELECT COUNT(*) FROM main.node WHERE url = OLD.url) = 1;
-      INSERT OR IGNORE INTO dirty SELECT id, 0 FROM main.node
-        WHERE OLD.url IS NOT NEW.url AND url = NEW.url AND (SELECT COUNT(*) FROM main.node WHERE url = NEW.url) = 2;
-    END;
-
-    CREATE TEMP TRIGGER IF NOT EXISTS dirty_node_tag_ins AFTER INSERT ON main.node_tag BEGIN
-      INSERT OR IGNORE INTO dirty VALUES (NEW.node_id, 0);
-    END;
-    CREATE TEMP TRIGGER IF NOT EXISTS dirty_node_tag_del AFTER DELETE ON main.node_tag BEGIN
-      INSERT OR IGNORE INTO dirty VALUES (OLD.node_id, 0);
-    END;
-    CREATE TEMP TRIGGER IF NOT EXISTS dirty_tag_upd AFTER UPDATE ON main.tag BEGIN
-      INSERT OR IGNORE INTO dirty_tags VALUES (1);
-    END;
-  `);
+// Raw SQL can drop TEMP objects (DROP TRIGGER, or DROP TABLE node taking its triggers
+// along); every one is IF NOT EXISTS, so reinstalling restores just what's missing.
+export async function ensureRuleTriggers() {
+  const [{ n }] = await sqlQuery(
+    `SELECT COUNT(*) n FROM sqlite_temp_master WHERE name IN (SELECT value FROM json_each(?))`, [TEMP_NAMES]);
+  if (n !== JSON.parse(TEMP_NAMES).length) await installRuleTriggers();
 }
 
 export const TREE_STATS_SQL = `
@@ -178,7 +154,9 @@ async function importLegacy(module) {
 // Every entry point (message handler, Chrome listener, timer) runs here: one at a time,
 // inside one transaction, so a handler's statements and TEMP tables never interleave
 // with another's across awaits, and its writes reach IndexedDB as one commit. Partial
-// work still commits when the handler throws, as it always has.
+// work still commits when the handler throws, as it always has. Before COMMIT,
+// settle() drains what the data-rule triggers queued (order packing, Chrome closes,
+// auto rules, badge).
 let dbQueue = Promise.resolve();
 export function withDb(fn) {
   const run = dbQueue.then(async () => {
@@ -187,6 +165,7 @@ export function withDb(fn) {
     let changes = null;
     try { return await fn(); }
     finally {
+      await settle();
       changes = await takeChanges().catch(e => { console.error('takeChanges:', e); return { reload: true }; });
       if (!sqlite3.get_autocommit(db)) {
         await sqlExec('COMMIT').catch(async e => {
@@ -200,6 +179,87 @@ export function withDb(fn) {
   });
   dbQueue = run.catch(() => {});
   return run;
+}
+
+// Sets a ctl flag (see js/rules-sql.js) for fn's duration; an outer caller's flag is
+// left alone. Flags never outlive the transaction either way (settle purges ctl).
+export async function withFlag(k, fn) {
+  await sqlRun(`INSERT OR IGNORE INTO ctl VALUES (?)`, [k]);
+  const fresh = rowsModified() > 0;
+  try { return await fn(); }
+  finally { if (fresh) await sqlRun(`DELETE FROM ctl WHERE k=?`, [k]).catch(() => {}); }
+}
+
+// ── Settle: drain the trigger queues before COMMIT ────────────────────────────
+// One `pending` query per pass; settlers can queue more work (a rule deleting a tab
+// queues a close), hence passes. Hitting the cap means a trigger/settler feedback loop.
+// The purge always runs: queue rows must never survive the transaction.
+const SETTLE_PASSES = 5;
+const settleHooks = { rules: null, badge: null };
+export function onSettle(hooks) { Object.assign(settleHooks, hooks); }
+
+// The DB queue is held while Chrome calls run, so none may hang it
+const chromeCall = p => Promise.race([p.catch(() => {}), new Promise(r => setTimeout(r, 3000))]);
+
+async function settleOrder() {
+  try { await sqlExec(SETTLE_ORDER_SQL); }
+  catch (e) { await sqlExec(`DELETE FROM q_ord; DELETE FROM ctl WHERE k='renumbering';`); throw e; }
+}
+
+// Rows are already deleted, so the resulting Chrome events find no node and no-op.
+// Tabs close before windows: an emptied window closes itself, windows.remove is the
+// fallback. A batch tabs.remove fails whole on one bad id, hence the per-tab retry.
+async function settleClose() {
+  await sqlExec(CLOSE_PRUNE_SQL);
+  const q = await sqlQuery(`SELECT node_type, chrome_id FROM q_close`);
+  const ungroup = (await sqlQuery(`SELECT chrome_id FROM q_ungroup`)).map(r => r.chrome_id);
+  await sqlExec(`DELETE FROM q_close; DELETE FROM q_ungroup;`);
+  const tabs = q.filter(r => r.node_type === 'tab').map(r => r.chrome_id);
+  if (tabs.length) await chromeCall(chrome.tabs.remove(tabs).catch(() =>
+    Promise.all(tabs.map(id => chrome.tabs.remove(id).catch(() => {})))));
+  for (const w of q.filter(r => r.node_type === 'win')) await chromeCall(chrome.windows.remove(w.chrome_id));
+  if (ungroup.length) await chromeCall(chrome.tabs.ungroup(ungroup).catch(() =>
+    Promise.all(ungroup.map(id => chrome.tabs.ungroup(id).catch(() => {})))));
+}
+
+async function settleRules() {
+  const ids = (await sqlQuery(`SELECT id FROM q_rules WHERE id IN (SELECT id FROM node)`)).map(r => r.id);
+  await sqlExec(`DELETE FROM q_rules`);
+  if (!settleHooks.rules) return;
+  await withFlag('rules_running', async () => {
+    for (const id of ids) {
+      if ((await sqlQuery(`SELECT 1 FROM node WHERE id=?`, [id])).length) await settleHooks.rules(id);
+    }
+  });
+}
+
+async function settleBadge() {
+  await sqlExec(`DELETE FROM ctl WHERE k='badge'`);
+  await settleHooks.badge?.();
+}
+
+const SETTLERS = [
+  [['ord'], settleOrder],
+  [['close', 'ungroup'], settleClose],
+  [['rules'], settleRules],
+  [['badge'], settleBadge],
+];
+
+async function settle() {
+  try {
+    for (let pass = 0; ; pass++) {
+      const keys = new Set((await sqlQuery(`SELECT k FROM pending`)).map(r => r.k));
+      if (!keys.size) break;
+      if (pass === SETTLE_PASSES) {
+        console.error('TabSQL settle: pass cap hit, still pending:', [...keys]);
+        break;
+      }
+      for (const [ks, fn] of SETTLERS) {
+        if (ks.some(k => keys.has(k))) await fn().catch(e => console.error(`${fn.name}:`, e));
+      }
+    }
+  } catch (e) { console.error('settle:', e); }
+  finally { await sqlExec(PURGE_SQL).catch(e => console.error('settle purge:', e)); }
 }
 
 // LRU of prepared statements
@@ -273,11 +333,6 @@ export async function inTransaction(fn) {
   catch (e) { await sqlExec('ROLLBACK TO tx; RELEASE tx'); throw e; }
 }
 
-export function extractDomain(url) {
-  if (!url) return null;
-  try { return new URL(url).hostname || null; } catch { return null; }
-}
-
 // win_rect ("left_top_width_height") for a Chrome window; null while minimized or
 // fullscreen, whose reported bounds aren't geometry worth restoring.
 export const winRect = w =>
@@ -323,142 +378,17 @@ export function buildSearchWhere(q) {
 
 
 async function applySchema() {
-  await sqlExec(`
-    CREATE TABLE IF NOT EXISTS node (
-      id             INTEGER PRIMARY KEY AUTOINCREMENT,
-      parent_id      INTEGER REFERENCES node(id),
-      node_type      TEXT    NOT NULL,
-      position       INTEGER NOT NULL DEFAULT 0,
-      is_collapsed   INTEGER NOT NULL DEFAULT 0,
-      is_open        INTEGER NOT NULL DEFAULT 0,
-      is_saved       INTEGER NOT NULL DEFAULT 0,
-      is_pinned      INTEGER NOT NULL DEFAULT 0,
-      order_by       INTEGER NOT NULL DEFAULT 0,
-      chrome_id      INTEGER DEFAULT NULL,
-      title          TEXT,
-      url            TEXT,
-      domain         TEXT,
-      favicon_url    TEXT,
-      note_text      TEXT,
-      color_active   TEXT,
-      color_saved    TEXT,
-      relicons       TEXT,
-      win_rect       TEXT,
-      created_at     TEXT    NOT NULL DEFAULT (datetime('now')),
-      updated_at     TEXT    NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE INDEX IF NOT EXISTS idx_type   ON node (node_type);
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_chrome_type_uniq ON node (node_type, chrome_id) WHERE chrome_id IS NOT NULL;
-    DROP VIEW IF EXISTS tab_flat;
-    DROP VIEW IF EXISTS window_summary;
-    DROP VIEW IF EXISTS node_tree;
-    CREATE VIEW node_tree AS
-      WITH RECURSIVE tree(id, node_type, level, win_node_id, group_node_id) AS (
-        SELECT id, node_type, 1, NULL, NULL
-        FROM node WHERE parent_id IS NULL
-        UNION ALL
-        SELECT n.id, n.node_type,
-               t.level + 1,
-               CASE WHEN t.node_type = 'win' THEN t.id ELSE t.win_node_id END,
-               CASE WHEN t.node_type = 'group' THEN t.id ELSE t.group_node_id END
-        FROM node n JOIN tree t ON n.parent_id = t.id
-      )
-      SELECT n.*, t.level, t.win_node_id, t.group_node_id
-      FROM node n JOIN tree t ON n.id = t.id;
-    CREATE VIEW tab_flat AS
-      SELECT n.id, n.node_type, n.title, n.url, n.favicon_url,
-             n.is_open, n.is_saved, n.is_collapsed, n.position,
-             n.color_active, n.color_saved,
-             p.id AS parent_id, p.title AS parent_title, p.node_type AS parent_type,
-             n.created_at, n.updated_at
-      FROM node n LEFT JOIN node p ON n.parent_id = p.id
-      WHERE n.node_type = 'tab';
-    CREATE VIEW window_summary AS
-      SELECT w.id, w.node_type,
-             COALESCE(w.title, 'Untitled') AS title,
-             w.is_open, w.is_saved, w.is_collapsed, w.win_rect,
-             COUNT(t.id) AS tab_count, COALESCE(SUM(t.is_open), 0) AS open_tab_count
-      FROM node w
-      LEFT JOIN node_tree t ON t.win_node_id = w.id AND t.node_type = 'tab'
-      WHERE w.node_type = 'win'
-      GROUP BY w.id;
-    CREATE TABLE IF NOT EXISTS quick_query (
-      id         INTEGER PRIMARY KEY AUTOINCREMENT,
-      label      TEXT    NOT NULL,
-      sql        TEXT    NOT NULL,
-      position   INTEGER NOT NULL DEFAULT 0,
-      is_default INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS idx_qquery_pos ON quick_query (position);
-    CREATE TABLE IF NOT EXISTS tag (
-      id    INTEGER PRIMARY KEY AUTOINCREMENT,
-      name  TEXT NOT NULL UNIQUE,
-      color TEXT NOT NULL DEFAULT '#7c9ef8'
-    );
-    CREATE TABLE IF NOT EXISTS node_tag (
-      node_id INTEGER NOT NULL,
-      tag_id  INTEGER NOT NULL,
-      PRIMARY KEY (node_id, tag_id)
-    );
-    CREATE TABLE IF NOT EXISTS win_auto_tag (
-      win_node_id INTEGER NOT NULL,
-      tag_id      INTEGER NOT NULL,
-      PRIMARY KEY (win_node_id, tag_id)
-    );
-    CREATE TABLE IF NOT EXISTS action_rule (
-      id             INTEGER PRIMARY KEY AUTOINCREMENT,
-      name           TEXT NOT NULL,
-      action_type    TEXT NOT NULL,
-      condition_type TEXT NOT NULL,
-      condition      TEXT NOT NULL,
-      config         TEXT,
-      is_auto        INTEGER NOT NULL DEFAULT 0,
-      position       INTEGER NOT NULL DEFAULT 0,
-      created_at     TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE TABLE IF NOT EXISTS config (
-      key   TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-  `);
+  await sqlExec(SCHEMA_SQL);
   // Migration: add order_by; seeds from position on first run only (try fails if column exists)
   try {
     await sqlExec(`ALTER TABLE node ADD COLUMN order_by INTEGER NOT NULL DEFAULT 0`);
     await sqlExec(`UPDATE node SET order_by = position`);
   } catch {}
-
-  // chrome_id lookups always filter node_type too, so idx_chrome_type_uniq covers them
-  await sqlExec(`
-    DROP INDEX IF EXISTS idx_parent;
-    DROP INDEX IF EXISTS idx_chrome;
-    CREATE INDEX IF NOT EXISTS idx_parent_order ON node (parent_id, order_by);
-    CREATE INDEX IF NOT EXISTS idx_url          ON node (url);
-    CREATE INDEX IF NOT EXISTS idx_node_tag_tag ON node_tag (tag_id);
-  `);
-
-  // Migration: the former single 'session' root is gone; its children become roots
-  await sqlExec(`
-    UPDATE node SET parent_id=NULL WHERE parent_id IN (SELECT id FROM node WHERE node_type='session');
-    DELETE FROM node_tag WHERE node_id IN (SELECT id FROM node WHERE node_type='session');
-    DELETE FROM node WHERE node_type='session';
-  `);
-
-  // updated_at tracks meaningful change only. Chrome-mirror churn (position, chrome_id,
-  // favicon, win_rect, collapse) and renumbering (order_by) don't count; user moves
-  // that only touch order_by set updated_at explicitly, which this trigger respects.
-  await sqlExec(`
-    DROP TRIGGER IF EXISTS node_touch;
-    CREATE TRIGGER node_touch AFTER UPDATE ON node
-    WHEN NEW.updated_at IS OLD.updated_at AND (
-         NEW.parent_id    IS NOT OLD.parent_id    OR NEW.node_type   IS NOT OLD.node_type
-      OR NEW.is_open      IS NOT OLD.is_open      OR NEW.is_saved    IS NOT OLD.is_saved
-      OR NEW.is_pinned    IS NOT OLD.is_pinned    OR NEW.title       IS NOT OLD.title
-      OR NEW.url          IS NOT OLD.url          OR NEW.note_text   IS NOT OLD.note_text
-      OR NEW.color_active IS NOT OLD.color_active OR NEW.color_saved IS NOT OLD.color_saved)
-    BEGIN
-      UPDATE node SET updated_at = datetime('now') WHERE id = NEW.id;
-    END;
-  `);
+  await sqlExec(SESSION_MIGRATION_SQL);
+  const tagSql = (await sqlQuery(`SELECT sql FROM sqlite_master WHERE name='node_tag'`))[0]?.sql ?? '';
+  if (!/REFERENCES/i.test(tagSql)) await sqlExec(FK_MIGRATION_SQL);
+  await sqlExec(INDEX_SQL);
+  await sqlExec(NODE_TOUCH_SQL);
 
   const count = (await sqlQuery('SELECT COUNT(*) c FROM quick_query'))[0]?.c ?? 0;
   if (+count === 0) await seedDefaultQueries();
@@ -475,28 +405,18 @@ export async function cfgNum(key, def) {
   return v != null && v !== '' && !isNaN(+v) ? +v : def;
 }
 
-// Re-pack order_by to 0..n-1 per parent (ties broken by id); pass parent ids to limit
-// scope (null = the root level). Ranks are materialized first because an UPDATE's
-// correlated subqueries see rows the same statement already modified.
+// Re-pack order_by to 0..n-1 now rather than at settle, for handlers that read packed
+// order (DFS paths, neighbours) before returning: the given parents (null = the root
+// level; no argument = every parent) plus whatever the triggers already queued.
+// Honours splice keys, ties by id.
 export async function renumberOrderBy(parentIds = null) {
-  let filter = '';
   if (parentIds) {
-    const ids = parentIds.filter(p => p != null).map(p => Math.trunc(+p)).filter(Number.isFinite);
-    const conds = [
-      ...(ids.length ? [`parent_id IN (${ids.join(',')})`] : []),
-      ...(parentIds.some(p => p == null) ? ['parent_id IS NULL'] : []),
-    ];
-    filter = `WHERE ${conds.join(' OR ') || '0'}`;
+    const pids = parentIds.map(p => { const n = Math.trunc(+p); return p == null || !Number.isFinite(n) ? null : n; });
+    await sqlRun(`INSERT OR IGNORE INTO q_ord SELECT value FROM json_each(?)`, [JSON.stringify(pids)]);
+  } else {
+    await sqlExec(`INSERT OR IGNORE INTO q_ord SELECT DISTINCT parent_id FROM node`);
   }
-  await sqlExec(`
-    DROP TABLE IF EXISTS tmp_ord;
-    CREATE TEMP TABLE tmp_ord AS
-      SELECT id, order_by ob, ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY order_by, id) - 1 rk
-      FROM node ${filter};
-    UPDATE node SET order_by = (SELECT rk FROM tmp_ord WHERE tmp_ord.id = node.id)
-      WHERE id IN (SELECT id FROM tmp_ord WHERE ob IS NOT rk);
-    DROP TABLE tmp_ord;
-  `);
+  await settleOrder();
 }
 
 // Ids of everything under a win node, not descending into nested wins — the set
@@ -512,9 +432,9 @@ export const winSubtree = idExpr => `
 export async function getRecursiveOpenChildren(nodeId) {
   return await sqlQuery(`
     WITH RECURSIVE d(id, chrome_id, is_open, node_type, path) AS (
-      SELECT id, chrome_id, is_open, node_type, printf('%08d', order_by) FROM node WHERE parent_id=?
+      SELECT id, chrome_id, is_open, node_type, ${seg('order_by')} FROM node WHERE parent_id=?
       UNION ALL
-      SELECT n.id, n.chrome_id, n.is_open, n.node_type, d.path || '/' || printf('%08d', n.order_by)
+      SELECT n.id, n.chrome_id, n.is_open, n.node_type, d.path || '/' || ${seg('n.order_by')}
       FROM node n JOIN d ON n.parent_id = d.id
     )
     SELECT id, chrome_id FROM d

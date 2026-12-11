@@ -1,12 +1,15 @@
 import {
-  ensureDb, withDb, sqlQuery, sqlRun, sqlInsert, sqlExec, inTransaction,
-  extractDomain, buildSearchWhere, DEFAULT_QUICK_QUERIES, bgState,
+  ensureDb, withDb, withFlag, onSettle, ensureRuleTriggers, sqlQuery, sqlRun, sqlInsert, sqlExec, inTransaction,
+  buildSearchWhere, DEFAULT_QUICK_QUERIES, bgState,
   getWinChromeId, getRecursiveOpenChildren, renumberOrderBy, rowsModified, NEXT_ROOT_ORDER,
   winSubtree, TREE_STATS_SQL, onDbChanges, winRect, winBounds,
 } from './js/bg-db.js';
-import { executeActionRule, chromeMoveIntoWin, invalidateAutoRules } from './js/bg-rules.js';
+import { seg } from './js/rules-sql.js';
+import { executeActionRule, applyAutoRules, chromeMoveIntoWin, invalidateAutoRules } from './js/bg-rules.js';
 import { initialize, resync, dedupeWindows, cascadeChildrenToChrome, graftTabs, updateBadge } from './js/bg-sync.js';
 import './js/bg-popup.js';
+
+onSettle({ rules: applyAutoRules, badge: updateBadge });
 
 const LEAF_TABS = `node_type='tab' AND url != '' AND id NOT IN (SELECT DISTINCT parent_id FROM node WHERE parent_id IS NOT NULL)`;
 
@@ -24,9 +27,9 @@ const TREE_COLS = `n.id, n.parent_id, n.node_type, n.is_collapsed, n.is_open, n.
 async function tabIndexFor(winId, nodeId) {
   return (await sqlQuery(`
     WITH RECURSIVE d(id, node_type, is_open, chrome_id, position, path) AS (
-      SELECT id, node_type, is_open, chrome_id, position, printf('%08d', order_by) FROM node WHERE parent_id=:win
+      SELECT id, node_type, is_open, chrome_id, position, ${seg('order_by')} FROM node WHERE parent_id=:win
       UNION ALL
-      SELECT n.id, n.node_type, n.is_open, n.chrome_id, n.position, d.path || '/' || printf('%08d', n.order_by)
+      SELECT n.id, n.node_type, n.is_open, n.chrome_id, n.position, d.path || '/' || ${seg('n.order_by')}
       FROM node n JOIN d ON n.parent_id = d.id
     )
     SELECT COALESCE((
@@ -45,7 +48,6 @@ async function handleMessage(cmd, payload) {
   switch (cmd) {
     case 'upsert_node': {
       const node = { ...payload.node };
-      if ('url' in node && !('domain' in node)) node.domain = extractDomain(node.url);
       let id;
       if ('id' in node) {
         const cols = Object.keys(node).filter(k => k !== 'id');
@@ -64,25 +66,19 @@ async function handleMessage(cmd, payload) {
       return { ok: true, id };
     }
 
+    // Tree-side delete takes the whole subtree; settle closes its open tabs/windows
     case 'delete_node': {
       const id = Math.trunc(+payload.id);
-      await sqlExec(`
+      await withFlag('cascade', () => sqlExec(`
         DROP TABLE IF EXISTS tmp_doomed;
         CREATE TEMP TABLE tmp_doomed AS
           WITH RECURSIVE d(id) AS (
             SELECT ${id} UNION ALL SELECT n.id FROM node n JOIN d ON n.parent_id = d.id
           ) SELECT id FROM d;
-      `);
-      const closeTabs = (await sqlQuery(
-        `SELECT chrome_id FROM node WHERE id IN (SELECT id FROM tmp_doomed)
-           AND node_type='tab' AND is_open=1 AND chrome_id IS NOT NULL`)).map(r => r.chrome_id);
-      await sqlExec(`
-        DELETE FROM node_tag     WHERE node_id     IN (SELECT id FROM tmp_doomed);
-        DELETE FROM win_auto_tag WHERE win_node_id IN (SELECT id FROM tmp_doomed);
-        DELETE FROM node         WHERE id          IN (SELECT id FROM tmp_doomed);
+        DELETE FROM node WHERE id IN (SELECT id FROM tmp_doomed);
         DROP TABLE tmp_doomed;
-      `);
-      return { ok: true, closeTabs };
+      `));
+      return { ok: true };
     }
 
     // Visible rows: descends into a node's children only while it's expanded, unless
@@ -149,10 +145,14 @@ async function handleMessage(cmd, payload) {
       return { ok: true };
     }
 
+    // Raw SQL obeys the data rules through the TEMP triggers (js/rules-sql.js)
     case 'bulk_exec': {
       const sql = payload.sql;
       const rows = await sqlQuery(sql);
-      if (!/^\s*SELECT/i.test(sql)) invalidateAutoRules();
+      if (!/^\s*SELECT/i.test(sql)) {
+        invalidateAutoRules();
+        await ensureRuleTriggers();
+      }
       return { ok: true, rows };
     }
 
@@ -206,7 +206,6 @@ async function handleMessage(cmd, payload) {
         bgState.adoptedTabIds.add(tab.id);
         await graftTabs([[id, tab.id, tab.index ?? 0]]);
       }
-      await updateBadge();
       return { ok: true };
     }
 
@@ -218,9 +217,9 @@ async function handleMessage(cmd, payload) {
       const wid = Math.trunc(+payload.winNodeId);
       const savedTabs = await sqlQuery(`
         WITH RECURSIVE d(id, url, is_open, is_saved, node_type, path) AS (
-          SELECT id, url, is_open, is_saved, node_type, printf('%08d', order_by) FROM node WHERE parent_id=?
+          SELECT id, url, is_open, is_saved, node_type, ${seg('order_by')} FROM node WHERE parent_id=?
           UNION ALL
-          SELECT n.id, n.url, n.is_open, n.is_saved, n.node_type, d.path || '/' || printf('%08d', n.order_by)
+          SELECT n.id, n.url, n.is_open, n.is_saved, n.node_type, d.path || '/' || ${seg('n.order_by')}
           FROM node n JOIN d ON n.parent_id = d.id
         )
         SELECT id, url FROM d WHERE node_type='tab' AND is_saved=1 AND is_open=0 AND url != '' ORDER BY path
@@ -231,7 +230,6 @@ async function handleMessage(cmd, payload) {
       chromeTabs.forEach(t => bgState.adoptedTabIds.add(t.id));
       await graftTabs(savedTabs.slice(0, chromeTabs.length).map((t, i) => [t.id, chromeTabs[i].id, i]));
       await sqlRun(`UPDATE node SET is_open=1, chrome_id=? WHERE id=?`, [newWin.id, wid]);
-      await updateBadge();
       return { ok: true };
     }
 
@@ -278,9 +276,23 @@ async function handleMessage(cmd, payload) {
       await sqlRun(`DELETE FROM quick_query WHERE id=?`, [payload.id]);
       return { ok: true };
 
+    // SQL import: exports are ORDER BY id, so children may precede parents (FK checks
+    // deferred to the end of the import); imported rows don't splice, close or run rules.
     case 'exec_raw': {
-      await inTransaction(() => sqlExec(payload.sql));
-      invalidateAutoRules();
+      await sqlExec('PRAGMA defer_foreign_keys=ON');
+      try {
+        await withFlag('cascade', () => withFlag('no_rules', () => inTransaction(async () => {
+          await sqlExec(payload.sql);
+          const bad = await sqlQuery('PRAGMA foreign_key_check');
+          if (bad.length) {
+            throw new Error(`Import rolled back: ${bad.length} row(s) reference missing rows ` +
+              `(first: ${bad[0].table} rowid ${bad[0].rowid} → ${bad[0].parent})`);
+          }
+        })));
+      } finally {
+        invalidateAutoRules();
+        await ensureRuleTriggers();
+      }
       return { ok: true };
     }
 
@@ -290,18 +302,17 @@ async function handleMessage(cmd, payload) {
     case 'import_nodes': {
       const ids = [];
       const rootBase = +(await sqlQuery(`SELECT ${NEXT_ROOT_ORDER} AS b`))[0].b;
-      await inTransaction(async () => {
+      await withFlag('no_rules', () => inTransaction(async () => {
         for (const { parent, ...node } of payload.nodes) {
           node.parent_id = parent == null ? null : ids[parent];
           if (parent == null) node.order_by += rootBase;
-          if (node.url) node.domain = extractDomain(node.url);
           const cols = Object.keys(node);
           ids.push(await sqlInsert(
             `INSERT INTO node (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
             cols.map(c => node[c])
           ));
         }
-      });
+      }));
       return { ok: true, count: ids.length };
     }
 
@@ -328,15 +339,10 @@ async function handleMessage(cmd, payload) {
       return { ok: true, id: newId };
     }
 
-    case 'delete_tag': {
-      const tid = Math.trunc(+payload.id);
-      await sqlExec(`
-        DELETE FROM node_tag     WHERE tag_id=${tid};
-        DELETE FROM win_auto_tag WHERE tag_id=${tid};
-        DELETE FROM tag          WHERE id=${tid};
-      `);
+    // node_tag / win_auto_tag rows go with it (ON DELETE CASCADE)
+    case 'delete_tag':
+      await sqlRun(`DELETE FROM tag WHERE id=?`, [payload.id]);
       return { ok: true };
-    }
 
     case 'get_node_tags':
       return {
@@ -498,7 +504,7 @@ async function handleMessage(cmd, payload) {
       if (!src || src.node_type === 'win') throw new Error('Only non-window nodes can move to a new window');
       const tabIds = [
         ...(src.node_type === 'tab' && src.is_open && src.chrome_id ? [src.chrome_id] : []),
-        ...getRecursiveOpenChildren(id).map(t => t.chrome_id),
+        ...(await getRecursiveOpenChildren(id)).map(t => t.chrome_id),
       ];
       const winId = await sqlInsert(
         `INSERT INTO node (node_type, is_open, is_saved, parent_id, order_by) VALUES ('win',0,?,NULL,${NEXT_ROOT_ORDER})`,

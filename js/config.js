@@ -311,8 +311,14 @@ async function exportSQL() {
     return `'${String(v).replace(/'/g, "''")}'`;
   }
 
+  // UPSERT, not INSERT OR REPLACE: REPLACE deletes the old row without firing the
+  // delete rules. Live Chrome state isn't exported (ids are per browser session and
+  // (node_type, chrome_id) is unique): new rows arrive closed, existing rows keep theirs.
+  const live = new Set(['is_open', 'chrome_id']);
+  const update = cols.filter(c => c !== 'id' && !live.has(c)).map(c => `${c}=excluded.${c}`).join(', ');
   const inserts = nodes.map(n =>
-    `INSERT OR REPLACE INTO node (${cols.join(', ')}) VALUES (${cols.map(c => sqlVal(n[c])).join(', ')});`
+    `INSERT INTO node (${cols.join(', ')}) VALUES (${cols.map(c => live.has(c) ? (c === 'is_open' ? '0' : 'NULL') : sqlVal(n[c])).join(', ')})` +
+    ` ON CONFLICT(id) DO UPDATE SET ${update};`
   );
 
   downloadFile('tabsql-export.sql', [SQL_DDL_COMMENT, '', ...inserts].join('\n'), 'text/plain');
