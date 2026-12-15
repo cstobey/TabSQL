@@ -63,6 +63,8 @@ def apply_schema(db):
     tag_sql = db.execute("SELECT sql FROM sqlite_master WHERE name='node_tag'").fetchone()[0]
     if 'REFERENCES' not in tag_sql.upper():
         db.executescript(SQL['FK_MIGRATION_SQL'])
+    if not db.execute("SELECT 1 FROM pragma_table_xinfo('action_rule') WHERE name='delay_secs'").fetchone():
+        db.executescript(SQL['ACTION_DELAY_MIGRATION_SQL'])
     db.executescript(SQL['INDEX_SQL'])
     db.executescript(SQL['NODE_TOUCH_SQL'])
 

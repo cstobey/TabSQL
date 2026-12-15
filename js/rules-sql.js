@@ -99,12 +99,46 @@ export const SCHEMA_SQL = `
     config         TEXT,
     is_auto        INTEGER NOT NULL DEFAULT 0,
     position       INTEGER NOT NULL DEFAULT 0,
-    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    delay_value    INTEGER NOT NULL DEFAULT 0,
+    delay_unit     TEXT NOT NULL DEFAULT 'Days' CHECK (delay_unit IN ('Seconds','Minutes','Hours','Days')),
+    delay_secs     INTEGER GENERATED ALWAYS AS (delay_value * CASE delay_unit
+                     WHEN 'Seconds' THEN 1 WHEN 'Minutes' THEN 60 WHEN 'Hours' THEN 3600 ELSE 86400 END) VIRTUAL
   );
   CREATE TABLE IF NOT EXISTS config (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
-  );`;
+  );
+  CREATE TABLE IF NOT EXISTS boot (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS boot_node (
+    boot_id INTEGER NOT NULL REFERENCES boot(id) ON DELETE CASCADE,
+    node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+    PRIMARY KEY (boot_id, node_id)
+  ) WITHOUT ROWID;`;
+
+// One-time, for action_rule tables created before delays had their own columns:
+// delay_days moves out of the config JSON. applySchema runs it only when delay_secs is
+// missing (pragma_table_xinfo, since generated columns are hidden from table_info).
+export const ACTION_DELAY_MIGRATION_SQL = `
+  ALTER TABLE action_rule ADD COLUMN delay_value INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE action_rule ADD COLUMN delay_unit TEXT NOT NULL DEFAULT 'Days'
+    CHECK (delay_unit IN ('Seconds','Minutes','Hours','Days'));
+  ALTER TABLE action_rule ADD COLUMN delay_secs INTEGER GENERATED ALWAYS AS (delay_value * CASE delay_unit
+    WHEN 'Seconds' THEN 1 WHEN 'Minutes' THEN 60 WHEN 'Hours' THEN 3600 ELSE 86400 END) VIRTUAL;
+  UPDATE action_rule SET delay_value = MAX(0, CAST(COALESCE(json_extract(config, '$.delay_days'), 0) AS INTEGER)),
+                         config = json_remove(config, '$.delay_days')
+    WHERE json_valid(config);`;
+
+// Browser restart detected (initialize, before every chrome_id is nulled): records what
+// was open at shutdown. "Last session" = the newest boot's nodes. No boot row when
+// nothing was open, so a restart with an empty browser doesn't hide the previous one.
+export const BOOT_SNAPSHOT_SQL = `
+  INSERT INTO boot DEFAULT VALUES;
+  INSERT INTO boot_node SELECT (SELECT MAX(id) FROM boot), id FROM node WHERE chrome_id IS NOT NULL;
+  DELETE FROM boot WHERE id = (SELECT MAX(id) FROM boot) AND NOT EXISTS (SELECT 1 FROM boot_node WHERE boot_id = boot.id);`;
 
 // The former single 'session' root is gone; its children become roots
 export const SESSION_MIGRATION_SQL = `

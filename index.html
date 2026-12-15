@@ -26,6 +26,8 @@
     --saved-tab:#859900;
     --focus-bg: #003d4f;
     --indent:   16px;
+    --guide:    #17434d;
+    --prev-boot:#859900;
     --row-h:    28px;
     --date-w:   66px;
   }
@@ -45,6 +47,8 @@
   #main      { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
   #tree-area { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden; }
   #tree      { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 4px 0; min-height: 0; }
+  /* lets the last row scroll up to the top of the panel */
+  #tree::after { content: ''; display: block; height: calc(100% - var(--row-h)); }
   #status  { font-size: 11px; color: var(--muted); padding: 3px 8px; background: var(--surface);
              border-top: 1px solid var(--border); flex-shrink: 0; }
 
@@ -78,7 +82,10 @@
 
   .upd     { width: var(--date-w); flex-shrink: 0; color: var(--muted); font: 10px 'JetBrains Mono','Consolas',monospace;
              white-space: nowrap; overflow: hidden; }
-  .indent  { flex-shrink: 0; }
+  /* one 1px guide at the left edge of every indent level; negative margin cancels the row's 1px padding so lines join across rows */
+  .upd.prev-boot { color: var(--prev-boot); }
+  .indent  { flex-shrink: 0; align-self: stretch; margin: -1px 0;
+             background: repeating-linear-gradient(to right, var(--guide) 0 1px, transparent 1px var(--indent)); }
   .node[data-type="split"] .upd { visibility: hidden; }
   .toggle  { width: 14px; flex-shrink: 0; color: var(--muted); font-size: 10px; text-align: center; }
   .icon    { width: 16px; flex-shrink: 0; font-size: 12px; margin: 0 3px; }
@@ -128,7 +135,9 @@
   mark.search-hl { background: var(--search-hl); color: inherit; border-radius: 2px; padding: 0 1px; }
 
   /* Note rows */
-  .note-row { display: flex; align-items: center; font-size: 11px; color: var(--muted); min-height: 18px; }
+  .note-row { display: flex; align-items: center; font-size: 11px; color: var(--muted); min-height: 18px;
+              background: repeating-linear-gradient(to right, var(--guide) 0 1px, transparent 1px var(--indent))
+                          calc(var(--date-w) + 4px) 0 / calc(var(--d) * var(--indent)) 100% no-repeat; }
   .note-bar { color: var(--border); margin-right: 5px; font-size: 14px; line-height: 1;
               flex-shrink: 0; user-select: none; }
   .note-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: italic; }

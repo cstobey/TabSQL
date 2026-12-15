@@ -8,8 +8,12 @@ import { seg } from './js/rules-sql.js';
 import { executeActionRule, applyAutoRules, chromeMoveIntoWin, invalidateAutoRules } from './js/bg-rules.js';
 import { initialize, resync, dedupeWindows, cascadeChildrenToChrome, graftTabs, updateBadge } from './js/bg-sync.js';
 import './js/bg-popup.js';
+import { refreshRuleTimers, refreshIfDelayed } from './js/bg-timers.js';
 
-onSettle({ rules: applyAutoRules, badge: updateBadge });
+onSettle({
+  rules: async id => { const n = await applyAutoRules(id); await refreshIfDelayed(); return n; },
+  badge: updateBadge,
+});
 
 const LEAF_TABS = `node_type='tab' AND url != '' AND id NOT IN (SELECT DISTINCT parent_id FROM node WHERE parent_id IS NOT NULL)`;
 
@@ -19,6 +23,7 @@ const TREE_COLS = `n.id, n.parent_id, n.node_type, n.is_collapsed, n.is_open, n.
   n.order_by, n.chrome_id, n.title, n.url, n.favicon_url, n.note_text, n.relicons, n.updated_at,
   (SELECT COUNT(*) FROM node c WHERE c.parent_id = n.id) AS child_count,
   EXISTS (SELECT 1 FROM node d WHERE d.url = n.url AND d.id != n.id) AS is_dup,
+  EXISTS (SELECT 1 FROM boot_node b WHERE b.node_id = n.id AND b.boot_id = (SELECT MAX(id) FROM boot)) AS in_last_boot,
   (SELECT json_group_array(json_object('id', t.id, 'name', t.name, 'color', t.color))
      FROM node_tag nt JOIN tag t ON t.id = nt.tag_id WHERE nt.node_id = n.id) AS tags`;
 
@@ -151,6 +156,7 @@ async function handleMessage(cmd, payload) {
       const rows = await sqlQuery(sql);
       if (!/^\s*SELECT/i.test(sql)) {
         invalidateAutoRules();
+        refreshRuleTimers();
         await ensureRuleTriggers();
       }
       return { ok: true, rows };
@@ -291,6 +297,7 @@ async function handleMessage(cmd, payload) {
         })));
       } finally {
         invalidateAutoRules();
+        refreshRuleTimers();
         await ensureRuleTriggers();
       }
       return { ok: true };
@@ -405,24 +412,29 @@ async function handleMessage(cmd, payload) {
 
     case 'save_action_rule': {
       const { id: aid, name: aname, action_type, condition_type, condition, config, is_auto, position: apos } = payload;
+      const dValue = Math.max(0, Math.trunc(+payload.delay_value) || 0);
+      const dUnit  = ['Seconds', 'Minutes', 'Hours', 'Days'].includes(payload.delay_unit) ? payload.delay_unit : 'Days';
       invalidateAutoRules();
+      refreshRuleTimers();
       if (aid) {
         await sqlRun(
-          `UPDATE action_rule SET name=?, action_type=?, condition_type=?, condition=?, config=?, is_auto=? WHERE id=?`,
-          [aname, action_type, condition_type, condition, config ?? null, is_auto ? 1 : 0, aid]
+          `UPDATE action_rule SET name=?, action_type=?, condition_type=?, condition=?, config=?, is_auto=?,
+             delay_value=?, delay_unit=? WHERE id=?`,
+          [aname, action_type, condition_type, condition, config ?? null, is_auto ? 1 : 0, dValue, dUnit, aid]
         );
         return { ok: true, id: aid };
       }
       const newId = await sqlInsert(
-        `INSERT INTO action_rule (name, action_type, condition_type, condition, config, is_auto, position)
-         VALUES (?,?,?,?,?,?,COALESCE(?,(SELECT COALESCE(MAX(position),-1)+1 FROM action_rule)))`,
-        [aname, action_type, condition_type, condition, config ?? null, is_auto ? 1 : 0, apos ?? null]
+        `INSERT INTO action_rule (name, action_type, condition_type, condition, config, is_auto, delay_value, delay_unit, position)
+         VALUES (?,?,?,?,?,?,?,?,COALESCE(?,(SELECT COALESCE(MAX(position),-1)+1 FROM action_rule)))`,
+        [aname, action_type, condition_type, condition, config ?? null, is_auto ? 1 : 0, dValue, dUnit, apos ?? null]
       );
       return { ok: true, id: newId };
     }
 
     case 'delete_action_rule':
       invalidateAutoRules();
+      refreshRuleTimers();
       await sqlRun(`DELETE FROM action_rule WHERE id=?`, [payload.id]);
       return { ok: true };
 
@@ -612,4 +624,4 @@ onDbChanges(changes => {
   for (const p of sidebarPorts) { try { p.postMessage(changes); } catch {} }
 });
 
-withDb(initialize).catch(e => console.error('TabSQL boot error:', e));
+withDb(initialize).then(() => refreshRuleTimers(0)).catch(e => console.error('TabSQL boot error:', e));

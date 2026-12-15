@@ -4,7 +4,7 @@ import * as SQLite from '../lib/wa-sqlite/src/sqlite-api.js';
 import { IDBMirrorVFS } from '../lib/wa-sqlite/src/examples/IDBMirrorVFS.js';
 import { MemoryVFS } from '../lib/wa-sqlite/src/examples/MemoryVFS.js';
 import {
-  SCHEMA_SQL, SESSION_MIGRATION_SQL, FK_MIGRATION_SQL, INDEX_SQL, NODE_TOUCH_SQL, DIRTY_SQL,
+  SCHEMA_SQL, ACTION_DELAY_MIGRATION_SQL, SESSION_MIGRATION_SQL, FK_MIGRATION_SQL, INDEX_SQL, NODE_TOUCH_SQL, DIRTY_SQL,
   RULES_TEMP_SQL, RULE_TRIGGERS_SQL, SETTLE_ORDER_SQL, CLOSE_PRUNE_SQL, PURGE_SQL, seg,
 } from './rules-sql.js';
 
@@ -24,6 +24,7 @@ export const DEFAULT_QUICK_QUERIES = [
 export const bgState = {
   adoptedTabIds:  new Set(),  // tabs a handler already bound to existing nodes; onTabCreated skips them
   movingTabIds:   new Map(),  // chromeTabId → timestamp of our own chrome.tabs.move (MOVE_SENTINEL_TTL_MS)
+  browserStarted: false,      // runtime.onStartup fired: this worker start is a real browser start, not an extension reload
 };
 
 // Echo events queue behind the (possibly long) handler that moved the tabs, so the
@@ -363,6 +364,11 @@ export function buildSearchWhere(q) {
       case 'tag':
         clauses.push('id IN (SELECT nt.node_id FROM node_tag nt JOIN tag t2 ON t2.id=nt.tag_id WHERE t2.name LIKE ?)');
         params.push(like); break;
+      // descendants of windows whose title matches (nearest win ancestor)
+      case 'win':
+        clauses.push(`id IN (SELECT id FROM node_tree WHERE win_node_id IN
+                             (SELECT id FROM node WHERE node_type='win' AND title LIKE ?))`);
+        params.push(like); break;
       case 'id': {
         const ids = t.value.split(',').map(Number).filter(Number.isInteger);
         clauses.push(ids.length ? `id IN (${ids.map(() => '?').join(',')})` : '0');
@@ -387,6 +393,9 @@ async function applySchema() {
   await sqlExec(SESSION_MIGRATION_SQL);
   const tagSql = (await sqlQuery(`SELECT sql FROM sqlite_master WHERE name='node_tag'`))[0]?.sql ?? '';
   if (!/REFERENCES/i.test(tagSql)) await sqlExec(FK_MIGRATION_SQL);
+  if (!(await sqlQuery(`SELECT 1 FROM pragma_table_xinfo('action_rule') WHERE name='delay_secs'`)).length) {
+    await sqlExec(ACTION_DELAY_MIGRATION_SQL);
+  }
   await sqlExec(INDEX_SQL);
   await sqlExec(NODE_TOUCH_SQL);
 

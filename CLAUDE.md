@@ -11,7 +11,7 @@ Chrome extension (Manifest V3) that manages browser tabs in a persistent tree vi
 | `background.js` | MV3 service worker entry point (ES module). Imports `js/bg-*.js` and `js/common.js`, defines `handleMessage` and the `chrome.runtime.onMessage` listener. |
 | `tree.js` | Sidebar ES module entry point. Imports all `js/*.js` modules and runs the boot sequence (loadDateFormat + syncFocusState + loadTags → load, loadQuickQueries, loadTheme). |
 | `index.html` | Sidebar shell — all CSS lives here. Loads `tree.js` as `type="module"`. |
-| `manifest.json` | Extension manifest. Background type `"module"`. Permissions: `tabs`, `tabGroups`, `windows`, `storage`, `unlimitedStorage`, `clipboardWrite`. |
+| `manifest.json` | Extension manifest. Background type `"module"`. Permissions: `tabs`, `tabGroups`, `windows`, `storage`, `alarms`, `unlimitedStorage`, `clipboardWrite`. |
 | `lib/wa-sqlite/` | Vendored wa-sqlite v1.2.0 (upstream layout kept so relative imports resolve): `dist/wa-sqlite-async.{mjs,wasm}` (Asyncify build), `src/sqlite-api.js`, `src/examples/IDBMirrorVFS.js` (storage), `src/examples/MemoryVFS.js` (legacy import only). npm is unreachable from this environment; files were fetched from the GitHub release tag. |
 | `lib/codemirror.js` | Vendored CodeMirror 6 bundle (committed). Built by `npm install && npm run build:cm` from `scripts/codemirror.entry.js` (a re-export list — add an export there when `js/sql-editor.js` needs a new CM symbol, then rebuild). Upstream CM moved off GitHub to code.haverbeke.berlin; npm packages are still current. |
 | `js/sql-editor.js` | `createSqlEditor(parent, { onRun, placeholderText })` — CodeMirror SQL editor (SQLite dialect, theme via CSS vars, Tab = accept/open completion, Mod-Enter = run). Returns a textarea-like `{ value, focus, setSchema }`. |
@@ -19,6 +19,7 @@ Chrome extension (Manifest V3) that manages browser tabs in a persistent tree vi
 | `test/` | Stdlib-Python test harness for the schema/triggers/settle loop (`python3 -m unittest discover -s test`). `harness.py`: `new_db()` (real schema + TEMP objects, FKs on), `DbCase`, `tree()`/`mk()` builders, `children`/`dfs`/`dump`, ports of `withDb`'s settle (`settle`, `run_handler`), `with_flag`, `renumber`, `splice_out_doomed`, and a recording `FakeChrome`. Test modules by topic; see `test/README.md` for adding cases. Port changes to `applySchema`/settle/`withFlag` there too. |
 | `js/common.js` | Shared pure logic used by both the service worker and the sidebar: `parseSearchTerms`. No DOM, Chrome API, or SQL dependencies. |
 | `js/bg-db.js` | DB init (`PRAGMA foreign_keys=ON`, `installRuleTriggers`), schema (`applySchema`, running the `rules-sql.js` constants), `withDb` (entry-point mutex + transaction + `settle` before COMMIT), `withFlag` (scoped `ctl` flag), `onSettle` (rules/badge hooks, wired in background.js), `ensureRuleTriggers` (reinstalls TEMP objects raw SQL dropped), SQL helpers — all async — (`sqlQuery`, `sqlRun` — via an LRU prepared-statement cache — `sqlInsert`, `sqlExec`, `inTransaction` (savepoint), `rowsModified`), `buildSearchWhere`, `renumberOrderBy`, `winRect`/`winBounds` (win_rect ↔ Chrome bounds), `NEXT_ROOT_ORDER`, `cfgNum`, `winSubtree` (SQL for a win's descendant ids, stopping at nested wins — use instead of `node_tree` for one window), the change feed (`takeChanges`, `onDbChanges`, `TREE_STATS_SQL`), `getRecursiveOpenChildren`, `getWinChromeId`, `bgState`, `MOVE_SENTINEL_TTL_MS`. |
+| `js/bg-timers.js` | Wakes delayed auto rules: `refreshRuleTimers` (debounced) → `tick` runs `runDelayedRules` under `withDb` and arms the next due time — `setTimeout` when < 30s, `chrome.alarms` (30s minimum, always armed as fallback) otherwise. Re-derived from the DB at every worker start, on rule save/delete, non-SELECT raw SQL, and whenever settle's rules hook ran with a delayed auto rule present. |
 | `js/bg-rules.js` | Rule engine: `executeActionRule` (batch SQL per action via `tmp_rule_match`), `applyAutoRules` (all `is_auto` rules against one node; settle runs it for each tab the triggers queued on insert or url/title change; the node id is pushed into the condition query, and the rule list is cached until `invalidateAutoRules` — called on rule save/delete and non-SELECT `bulk_exec`/`exec_raw`), `chromeMoveIntoWin` (chrome-move open tabs into a win node at the strip index implied by DFS tree order — one move per tab, since the `movingTabIds` sentinel is single-use — reopening it around the first tab if closed). |
 | `js/bg-sync.js` | Chrome event handlers (`onTab*`, `onWindow*`, `onTabGroup*`), `resync`, `initialize`, `adoptWindows`/`mergeWindow`/`scheduleAdoption` (restore adoption), `dedupeWindows`, `chromeReparentTab`, `cascadeChildrenToChrome`, `graftTabs` (bind new Chrome tabs to existing nodes, removing raced strays), `spliceOutDoomed` (Chrome-driven bulk delete of `tmp_doomed` under `no_close` + `splice_win`), `queueWindowPositions` (50ms-coalesced position refresh), `updateBadge` (skips unchanged counts; called by settle's badge signal and at boot), `upsertTabGroup`. |
 | `js/bg-popup.js` | `openOrFocusPopup`, `onBoundsChanged` (saves popup geometry to config), toolbar/command listeners. |
@@ -98,6 +99,9 @@ PRIMARY KEY (node_id, tag_id)
 ```
 Foreign keys are ON (`PRAGMA foreign_keys=ON` before any BEGIN), so deleting a node or tag removes its tag rows — never delete them by hand. `node.parent_id → node(id)` is NO ACTION: a dangling parent fails with SQLite's generic `FOREIGN KEY constraint failed`. Existing DBs were migrated once (`FK_MIGRATION_SQL`, detected by `node_tag` lacking `REFERENCES`), dropping orphan tag rows and NULLing dangling parents.
 
+### `boot` / `boot_node` tables (permanent)
+`initialize()` snapshots `node WHERE chrome_id IS NOT NULL` into `boot_node` under a new `boot` row (`BOOT_SNAPSHOT_SQL`) right before nulling every chrome_id on a browser restart — i.e. exactly what was open at shutdown. No row when nothing was open. A restart is `bgState.browserStarted`, set synchronously by `chrome.runtime.onStartup`; `storage.session` alone isn't enough because an extension reload clears it too (that still nulls chrome_ids, but records no boot). "Last session" = nodes of `MAX(boot.id)`; `get_tree`/`get_rows` expose it as `in_last_boot` and the sidebar tints the row's date gutter (`.upd.prev-boot`, `--prev-boot`). Both FKs cascade, so deleted nodes drop out.
+
 ### `config` table
 Key/value store for persistent settings. Written by `set_config`, read by `get_config`.
 ```
@@ -125,21 +129,27 @@ Removing a win_auto_tag entry stops future auto-tagging but does NOT remove the 
 ```
 id             INTEGER PK AUTOINCREMENT
 name           TEXT
-action_type    TEXT  -- 'add_tag' | 'delete' | 'move' | 'save_on_close'
+action_type    TEXT  -- 'add_tag' | 'delete' | 'move' | 'save_on_close' | 'save_close'
 condition_type TEXT  -- 'search' | 'sql'
 condition      TEXT  -- search string or SQL SELECT returning node ids
-config         TEXT  -- JSON: {tag_id?, delay_days?, window_name?, target_win_id? (legacy)}
+config         TEXT  -- JSON: {tag_id?, window_name?, target_win_id? (legacy)}
 is_auto        INTEGER (0/1)
 position       INTEGER
 created_at     TEXT
+delay_value    INTEGER  -- human-entered age gate (delete / save_close)
+delay_unit     TEXT  -- 'Seconds' | 'Minutes' | 'Hours' | 'Days' (no Months: it has no honest length)
+delay_secs     INTEGER  -- GENERATED VIRTUAL from the two above; the only one SQL compares
 ```
 
 The engine (`bg-rules.js`) fills TEMP TABLE `tmp_rule_match(id)` from the condition, then each action is a batch statement:
 - `save_on_close`: marks matching open tabs `is_saved=1` — no closing. `onTabRemoved` just honors the flag.
 
+Auto rules with a delay (`delay_secs > 0`) are re-evaluated by the timers in `bg-timers.js`, since no tab event wakes them once their age gate has not yet passed (`runDelayedRules`; only rows the action would still change count as pending, else an already-saved closed tab would be perpetually due).
+
 Every `is_auto` rule (any action type) also runs per-node via `applyAutoRules(nodeId)` on tab create and url/title change: the match set is narrowed to that one node, so each action's batch SQL touches only it. The loop stops early if an action (delete/move) removed the node. `run_auto_actions` still runs the same rules across the whole tree on demand.
-- `delete`: after the `delay_days` age gate, deletes the matched subtrees (recursive CTE, like `delete_node`) and closes any open Chrome tabs/windows they contained. Rows are deleted before the Chrome close so the resulting events no-op.
+- `delete`: after the `delay_secs` age gate, deletes the matched subtrees (recursive CTE, like `delete_node`) and closes any open Chrome tabs/windows they contained. Rows are deleted before the Chrome close so the resulting events no-op.
 - `move`: resolves `config.window_name` to a win node by title, creating it as a saved closed root-level window when absent. Matched tabs reparent under it (relative order kept, appended); each moved tab's descendants splice onto its former parent. If a moved tab is open and the target window is closed, the window is reopened around that tab via `chrome.windows.create({tabId})` (its own saved children stay closed) and remaining open tabs are chrome-moved in. A matched tab whose url has a saved closed node in the target window (paired by url + rank) merges into that node instead — the existing node keeps its id/place/created_at and takes the chrome_id, tags, and note if it had none.
+- `save_close`: after the same `delay_secs` gate as delete (matches whose `updated_at` is newer than now − `delay_secs` are dropped), marks matching *open* tabs `is_saved=1, is_open=0` and closes the open ones via `chrome.tabs.remove` (the row is already closed, so `onTabRemoved` no-ops).
 - `add_tag`: single `INSERT OR IGNORE ... SELECT`.
 
 ## Data rules: TEMP triggers + settle
@@ -282,7 +292,7 @@ All messages: `{ to: 'background', cmd, payload }` → response `{ ok, data }` o
 
 ## Search term parser
 
-`parseSearchTerms(q)` in `js/common.js` splits a query into `[{field, value}]`. Field is null for bare terms. `buildSearchWhere(q)` in `bg-db.js` calls it and returns `{ where, params }` for a parameterized SQL WHERE clause. Supported field prefixes: `title`, `url`, `domain`, `note`, `label`, `tag`, `id` (`id:1,2,3` — exact id list; the SQL panel's ⧩ Filter button writes one from the last result's `id`/`node_id` column).
+`parseSearchTerms(q)` in `js/common.js` splits a query into `[{field, value}]` (`field:"quoted value"` allowed). Field is null for bare terms. `buildSearchWhere(q)` in `bg-db.js` calls it and returns `{ where, params }` for a parameterized SQL WHERE clause. Supported field prefixes: `title`, `url`, `domain`, `note`, `label`, `tag`, `win` (descendants of windows whose title matches), `id` (`id:1,2,3` — exact id list; the SQL panel's ⧩ Filter button writes one from the last result's `id`/`node_id` column).
 
 ### updateBadge
 Called by settle whenever a trigger raised the `badge` signal (open tab inserted/deleted/opened/closed), and on boot. Queries the open tab count and sets `chrome.action.setBadgeText`.

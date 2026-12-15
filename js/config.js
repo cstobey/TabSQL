@@ -17,6 +17,8 @@ export const COLOR_VARS = [
   { prop: '--search-hl', label: 'Search highlight', def: '#5a4a00' },
   { prop: '--dup-url',   label: 'Duplicate URL',    def: '#f38ba8' },
   { prop: '--saved-tab', label: 'Saved marker',     def: '#a6e3a1' },
+  { prop: '--guide',     label: 'Indent guides',    def: '#17434d' },
+  { prop: '--prev-boot', label: 'Last-session time', def: '#a6e3a1' },
   { prop: '--focus-bg',  label: 'Focus highlight',  def: '#1a3a5c' },
 ];
 

@@ -16,9 +16,11 @@ export async function loadCfgActions() {
   list.innerHTML = rules.map(r => {
     const cfg = r.config ? JSON.parse(r.config) : {};
     const tagName = cfg.tag_id ? (state.allTags.find(t => t.id === cfg.tag_id)?.name ?? '?') : '';
+    const delay = r.delay_value > 0 ? ` (${r.delay_value} ${r.delay_unit.toLowerCase()})` : '';
     const badgeText = r.action_type === 'add_tag'       ? `tag:${tagName}`
-                    : r.action_type === 'delete'        ? `delete${cfg.delay_days ? ` (${cfg.delay_days}d)` : ''}`
+                    : r.action_type === 'delete'        ? `delete${delay}`
                     : r.action_type === 'move'          ? `move→${cfg.window_name ?? '#' + (cfg.target_win_id ?? '?')}`
+                    : r.action_type === 'save_close'    ? `save+close${delay}`
                     : r.action_type === 'save_on_close' ? 'save-on-close'
                     : r.action_type;
     return `
@@ -81,6 +83,7 @@ function showActionEditor(existing) {
           <option value="add_tag"       ${existing?.action_type === 'add_tag'       ? 'selected' : ''}>Add tag</option>
           <option value="delete"        ${existing?.action_type === 'delete'        ? 'selected' : ''}>Delete</option>
           <option value="move"          ${existing?.action_type === 'move'          ? 'selected' : ''}>Move to window</option>
+          <option value="save_close"    ${existing?.action_type === 'save_close'    ? 'selected' : ''}>Save and close</option>
           <option value="save_on_close" ${existing?.action_type === 'save_on_close' ? 'selected' : ''}>Save on close</option>
         </select>
       </div>
@@ -89,8 +92,12 @@ function showActionEditor(existing) {
         <select id="ae-tag">${tagOpts}</select>
       </div>
       <div class="action-editor-row" id="ae-delay-row">
-        <label for="ae-delay">Delay (days)</label>
-        <input type="number" id="ae-delay" value="${cfg.delay_days ?? 0}" min="0" title="0 = immediate">
+        <label for="ae-delay">Delay</label>
+        <span class="ae-btns">
+          <input type="number" id="ae-delay" value="${existing?.delay_value ?? 0}" min="0" title="0 = immediate" style="width:70px">
+          <select id="ae-delay-unit">${['Seconds', 'Minutes', 'Hours', 'Days'].map(u =>
+            `<option ${(existing?.delay_unit ?? 'Days') === u ? 'selected' : ''}>${u}</option>`).join('')}</select>
+        </span>
       </div>
       <div class="action-editor-row" id="ae-win-row">
         <label for="ae-win">Window name</label>
@@ -122,12 +129,14 @@ function showActionEditor(existing) {
 
   const container = document.createElement('div');
   container.innerHTML = editorHtml;
-  list.prepend(container);
+  list.querySelector('#action-editor-form')?.parentElement.remove();
+  const row = existing && list.querySelector(`.action-row[data-rule-id="${existing.id}"]`);
+  if (row) row.after(container); else list.prepend(container);
 
   function updateVisibility() {
     const type = document.getElementById('ae-type').value;
     document.getElementById('ae-tag-row').style.display   = type === 'add_tag' ? '' : 'none';
-    document.getElementById('ae-delay-row').style.display = type === 'delete'  ? '' : 'none';
+    document.getElementById('ae-delay-row').style.display = ['delete', 'save_close'].includes(type) ? '' : 'none';
     document.getElementById('ae-win-row').style.display   = type === 'move'    ? '' : 'none';
   }
   updateVisibility();
@@ -144,9 +153,9 @@ function showActionEditor(existing) {
     const condition = document.getElementById('ae-condition').value.trim();
     const isAuto    = document.getElementById('ae-auto').checked;
     if (!name || !condition) return;
+    const hasDelay = type === 'delete' || type === 'save_close';
     const cfgObj = {};
     if (type === 'add_tag') cfgObj.tag_id = +document.getElementById('ae-tag').value;
-    if (type === 'delete')  cfgObj.delay_days = +document.getElementById('ae-delay').value;
     if (type === 'move') {
       const wn = document.getElementById('ae-win').value.trim();
       if (wn) cfgObj.window_name = wn;
@@ -156,6 +165,8 @@ function showActionEditor(existing) {
       id: existing?.id,
       name, action_type: type, condition_type: condType, condition,
       config: JSON.stringify(cfgObj), is_auto: isAuto,
+      delay_value: hasDelay ? +document.getElementById('ae-delay').value : 0,
+      delay_unit:  document.getElementById('ae-delay-unit').value,
     });
     container.remove();
     await loadCfgActions();

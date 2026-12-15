@@ -110,6 +110,16 @@ export async function chromeMoveIntoWin(winId, tabChromeIds) {
   }
 }
 
+// Drops matches that changed more recently than the rule's delay (delay_secs is the
+// generated column built from the human-entered value + unit).
+async function ageGate(rule) {
+  if (!(rule.delay_secs > 0)) return;
+  await sqlRun(
+    `DELETE FROM tmp_rule_match WHERE id NOT IN (SELECT id FROM node WHERE updated_at <= datetime('now', ?))`,
+    [`-${rule.delay_secs} seconds`]
+  );
+}
+
 const ACTIONS = {
   // A deleted tag leaves rules pointing at nothing; the FK would reject the insert
   async add_tag(cfg) {
@@ -123,14 +133,8 @@ const ACTIONS = {
 
   // Deletes matched subtrees (like delete_node) after the optional age gate; settle
   // closes any open Chrome tabs/windows they contained.
-  async delete(cfg) {
-    const days = +(cfg.delay_days ?? 0);
-    if (days > 0) {
-      await sqlRun(
-        `DELETE FROM tmp_rule_match WHERE id NOT IN (SELECT id FROM node WHERE updated_at <= datetime('now', ?))`,
-        [`-${days} days`]
-      );
-    }
+  async delete(cfg, rule) {
+    await ageGate(rule);
     const count = (await sqlQuery(`SELECT COUNT(*) c FROM tmp_rule_match`))[0].c;
     if (!count) return 0;
     await withFlag('cascade', () => sqlExec(`
@@ -232,6 +236,21 @@ const ACTIONS = {
     return moved.length;
   },
 
+  // Saves matched tabs and closes the open ones. The row is marked closed before the
+  // Chrome close (chrome_id cleared), so the resulting onTabRemoved finds nothing and no-ops.
+  async save_close(cfg, rule) {
+    await ageGate(rule);
+    const open = await sqlQuery(
+      `SELECT chrome_id FROM node
+       WHERE id IN (SELECT id FROM tmp_rule_match) AND node_type='tab' AND is_open=1 AND chrome_id IS NOT NULL`);
+    await sqlRun(`
+      UPDATE node SET is_saved=1, is_open=0
+      WHERE id IN (SELECT id FROM tmp_rule_match) AND node_type='tab' AND is_open=1`);
+    const count = await rowsModified();
+    if (open.length) { try { await chrome.tabs.remove(open.map(r => r.chrome_id)); } catch {} }
+    return count;
+  },
+
   async save_on_close() {
     await sqlRun(`
       UPDATE node SET is_saved=1
@@ -246,7 +265,7 @@ export function executeActionRule(rule) {
   return withFlag('rules_running', async () => {
     if (!await matchRule(rule)) return 0;
     const cfg = rule.config ? JSON.parse(rule.config) : {};
-    const count = ACTIONS[rule.action_type] ? await ACTIONS[rule.action_type](cfg) : 0;
+    const count = ACTIONS[rule.action_type] ? await ACTIONS[rule.action_type](cfg, rule) : 0;
     await sqlExec(`DROP TABLE IF EXISTS tmp_rule_match`);
     return count;
   });
@@ -265,10 +284,37 @@ export async function applyAutoRules(nodeId) {
     if (!(await sqlQuery(`SELECT 1 FROM tmp_rule_match LIMIT 1`)).length) continue;
     try {
       const cfg = rule.config ? JSON.parse(rule.config) : {};
-      count += ACTIONS[rule.action_type] ? await ACTIONS[rule.action_type](cfg) : 0;
+      count += ACTIONS[rule.action_type] ? await ACTIONS[rule.action_type](cfg, rule) : 0;
     } catch {}
     if (!(await sqlQuery(`SELECT 1 FROM node WHERE id=?`, [nodeId])).length) break;
   }
   await sqlExec(`DROP TABLE IF EXISTS tmp_rule_match`);
   return count;
+}
+
+export async function hasDelayedAutoRules() {
+  return (await getAutoRules()).some(r => r.delay_secs > 0);
+}
+
+// Timer pass for auto rules with a delay: nothing else wakes them once the triggering
+// tab event is past, so a timer must. Runs each rule (the age gate acts on what is due),
+// then returns seconds until the next still-pending match comes due, or null.
+// Only rows the action would still change count as pending (save_close ignores closed
+// tabs); otherwise an already-acted row would be "due" again forever.
+const PENDING = { save_close: `AND node_type='tab' AND is_open=1` };
+
+export async function runDelayedRules() {
+  let next = null;
+  const rules = await sqlQuery(`SELECT * FROM action_rule WHERE is_auto=1 AND delay_secs>0 ORDER BY position, id`);
+  for (const rule of rules) {
+    await executeActionRule(rule);
+    if (!await matchRule(rule)) continue;
+    const due = (await sqlQuery(
+      `SELECT MIN(CAST(strftime('%s', updated_at) AS INTEGER)) + ? - CAST(strftime('%s','now') AS INTEGER) AS s
+       FROM node WHERE id IN (SELECT id FROM tmp_rule_match) ${PENDING[rule.action_type] ?? ''}`,
+      [rule.delay_secs]))[0]?.s;
+    if (due != null) next = Math.min(next ?? Infinity, Math.max(1, due));
+  }
+  await sqlExec(`DROP TABLE IF EXISTS tmp_rule_match`);
+  return next;
 }

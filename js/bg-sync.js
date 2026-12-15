@@ -3,7 +3,7 @@ import {
   bgState, getRecursiveOpenChildren, getWinChromeId,
   renumberOrderBy, rowsModified, cfgNum, NEXT_ROOT_ORDER, winSubtree, MOVE_SENTINEL_TTL_MS, winRect,
 } from './bg-db.js';
-import { SPLICE_OUT_DOOMED_SQL } from './rules-sql.js';
+import { SPLICE_OUT_DOOMED_SQL, BOOT_SNAPSHOT_SQL } from './rules-sql.js';
 
 async function nodeDbId(chromeId, type) {
   return (await sqlQuery(
@@ -300,6 +300,9 @@ export async function initialize() {
   // re-attach restored windows by URL instead.
   const { sessionAlive } = await chrome.storage.session.get('sessionAlive');
   if (!sessionAlive) {
+    // storage.session is also cleared by an extension reload; only onStartup (set
+    // synchronously at script load, long before ensureDb resolves) marks a real restart.
+    if (bgState.browserStarted) await sqlExec(BOOT_SNAPSHOT_SQL);
     await sqlRun(`UPDATE node SET chrome_id=NULL WHERE chrome_id IS NOT NULL`);
     await chrome.storage.session.set({ sessionAlive: 1 });
   }
@@ -793,6 +796,7 @@ function guard(fn) {
 chrome.windows.onCreated.addListener(guard(onWindowCreated));
 chrome.windows.onRemoved.addListener(guard(onWindowRemoved));
 chrome.tabs.onCreated.addListener(guard(onTabCreated));
+chrome.runtime.onStartup.addListener(() => { bgState.browserStarted = true; });
 chrome.tabs.onRemoved.addListener(guard(onTabRemoved));
 chrome.tabs.onUpdated.addListener(guard(onTabUpdated));
 chrome.tabs.onMoved.addListener(guard(onTabMoved));
