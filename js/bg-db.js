@@ -364,11 +364,26 @@ export function buildSearchWhere(q) {
       case 'tag':
         clauses.push('id IN (SELECT nt.node_id FROM node_tag nt JOIN tag t2 ON t2.id=nt.tag_id WHERE t2.name LIKE ?)');
         params.push(like); break;
-      // descendants of windows whose title matches (nearest win ancestor)
+      // Only win nodes are matched by title; the term then yields each such window and its
+      // whole subtree (nested windows included). Other terms AND-narrow that set.
       case 'win':
-        clauses.push(`id IN (SELECT id FROM node_tree WHERE win_node_id IN
-                             (SELECT id FROM node WHERE node_type='win' AND title LIKE ?))`);
+        clauses.push(`id IN (WITH RECURSIVE w(id) AS (
+                               SELECT id FROM node WHERE node_type='win' AND title LIKE ?
+                               UNION SELECT n.id FROM node n JOIN w ON n.parent_id = w.id
+                             ) SELECT id FROM w)`);
         params.push(like); break;
+      // nodes open at a browser restart: last | prev | any (every retained one) | <boot id>
+      case 'boot': {
+        const v = t.value.toLowerCase();
+        const which = v === 'last' ? '(SELECT MAX(id) FROM boot)'
+                    : v === 'prev' ? '(SELECT id FROM boot ORDER BY id DESC LIMIT 1 OFFSET 1)'
+                    : null;
+        if (v === 'any') clauses.push('id IN (SELECT node_id FROM boot_node)');
+        else if (which) clauses.push(`id IN (SELECT node_id FROM boot_node WHERE boot_id = ${which})`);
+        else if (/^\d+$/.test(v)) { clauses.push('id IN (SELECT node_id FROM boot_node WHERE boot_id = ?)'); params.push(+v); }
+        else clauses.push('0');
+        break;
+      }
       case 'id': {
         const ids = t.value.split(',').map(Number).filter(Number.isInteger);
         clauses.push(ids.length ? `id IN (${ids.map(() => '?').join(',')})` : '0');

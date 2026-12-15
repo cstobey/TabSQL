@@ -89,7 +89,7 @@ export function rowHtml(n, depth, searchOpts = null) {
   const cls     = `node${n.is_open && isTab ? ' open-tab' : ''}${n.id === state.selected ? ' selected' : ''}`;
 
   return `<div class="${cls}" data-id="${n.id}" data-type="${n.node_type}" data-depth="${depth}" draggable="true" title="${escHtml(n.url || '')}">`
-    + `<span class="upd${n.in_last_boot ? ' prev-boot' : ''}" data-ts="${escHtml(n.updated_at ?? '')}">${escHtml(fmtDate(n.updated_at))}</span>`
+    + `<span class="upd${n.in_marked_boot ? ' prev-boot' : ''}" data-ts="${escHtml(n.updated_at ?? '')}">${escHtml(fmtDate(n.updated_at))}</span>`
     + `<span class="indent" style="width:${depth * 16}px"></span>`
     + toggle + saved + dup + pin + icon
     + `<span class="label-group"><span class="label${label ? '' : ' muted'}">${hl(label)}</span>${tagChipsHtml(n.tags)}</span>`

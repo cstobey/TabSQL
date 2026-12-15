@@ -188,11 +188,15 @@
   .cfg-body.hidden { display: none; }
   .cfg-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .cfg-lbl { font-size: 11px; color: var(--muted); }
+  .cfg-sub { font-size: 11px; font-weight: 600; color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 2px; }
+  .cfg-terms { font-size: 11px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
+  .cfg-terms code { color: var(--text); font: 11px 'JetBrains Mono','Consolas',monospace; }
   #cfg-io-status { font-size: 11px; color: var(--muted); }
   .cfg-input { background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 3px;
                padding: 2px 6px; font: 11px 'JetBrains Mono','Consolas',monospace; outline: none; width: 150px; }
   .cfg-input:focus { border-color: var(--accent); }
-  .cfg-colors-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; }
+  /* as many columns as fit (one when narrow) */
+  .cfg-colors-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px 12px; }
   .cfg-color-row { display: flex; align-items: center; gap: 6px; }
   .cfg-color-row label { font-size: 11px; color: var(--text); flex: 1; min-width: 0; }
   .cfg-color-row input[type=color] { width: 32px; height: 20px; border: 1px solid var(--border);
@@ -216,6 +220,9 @@
   /* Action rules in config */
   .action-list { display: flex; flex-direction: column; gap: 6px; }
   .action-row { background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; }
+  .action-row.dragging { opacity: .4; }
+  .action-row.drop-before { box-shadow: 0 -2px 0 var(--accent); }
+  .action-row.drop-after  { box-shadow: 0 2px 0 var(--accent); }
   .action-row-hdr { display: flex; align-items: center; gap: 6px; }
   .action-badge { font-size: 9px; padding: 1px 5px; border-radius: 8px; background: var(--surface); color: var(--muted); }
   .action-badge.auto { background: rgba(38,139,210,.2); color: var(--accent); }
@@ -276,8 +283,75 @@
 
 <div id="config-panel" class="hidden">
   <div class="cfg-section">
-    <div class="cfg-hdr" data-target="cfg-io-body">Import / Export</div>
-    <div id="cfg-io-body" class="cfg-body">
+    <div class="cfg-hdr" data-target="cfg-search-body">Search</div>
+    <div id="cfg-search-body" class="cfg-body">
+      <div class="cfg-row">
+        <label class="cfg-lbl" for="cfg-boot">Restart session</label>
+        <select id="cfg-boot" class="btn" style="padding:2px 6px;max-width:60%"></select>
+        <button class="btn" id="cfg-boot-filter" title="Search for the tabs open in this session">⧩</button>
+      </div>
+      <div class="cfg-lbl">The chosen session's rows get a coloured time stamp in the tree; ⧩ filters to them.</div>
+      <div class="cfg-row">
+        <label class="cfg-lbl" for="cfg-boot-keep">Sessions to keep</label>
+        <input type="number" id="cfg-boot-keep" class="cfg-input" min="1" style="width:64px">
+      </div>
+      <div class="cfg-lbl">Search terms (all must match):</div>
+      <div id="cfg-terms" class="cfg-terms">
+        <div><code>text</code> — title, URL or note contains text</div>
+        <div><code>title:x</code> — title contains x</div>
+        <div><code>url:x</code> — URL contains x</div>
+        <div><code>domain:x</code> — hostname contains x</div>
+        <div><code>note:x</code> — note text contains x</div>
+        <div><code>tag:x</code> — has a tag whose name contains x (alias label:x)</div>
+        <div><code>win:x</code> — inside a window whose title contains x</div>
+        <div><code>id:1,2,3</code> — exact node ids</div>
+        <div><code>boot:last</code> — open at a browser restart; also prev, any (all kept sessions), or a session id</div>
+        <div><code>field:"a b"</code> — quote a value that contains spaces, e.g. win:"My Window"</div>
+      </div>
+    </div>
+  </div>
+  <div class="cfg-section">
+    <div class="cfg-hdr collapsed" data-target="cfg-tags-body">Tags</div>
+    <div id="cfg-tags-body" class="cfg-body hidden">
+      <div id="cfg-tag-list" class="tag-list"></div>
+      <div class="tag-new-row">
+        <input type="text" id="cfg-tag-name" placeholder="New tag name…">
+        <input type="color" id="cfg-tag-color" value="#7c9ef8">
+        <button class="btn" id="cfg-tag-add">Add</button>
+      </div>
+    </div>
+  </div>
+  <div class="cfg-section">
+    <div class="cfg-hdr collapsed" data-target="cfg-actions-body">Actions</div>
+    <div id="cfg-actions-body" class="cfg-body hidden">
+      <div id="cfg-action-list" class="action-list"></div>
+      <div class="cfg-row">
+        <button class="btn" id="cfg-action-new">＋ New action</button>
+        <button class="btn" id="cfg-action-run-all">▶ Run auto</button>
+        <span id="cfg-actions-status"></span>
+      </div>
+    </div>
+  </div>
+  <div class="cfg-section">
+    <div class="cfg-hdr collapsed" data-target="cfg-display-body">Display</div>
+    <div id="cfg-display-body" class="cfg-body hidden">
+      <div class="cfg-row">
+        <label class="cfg-lbl" for="cfg-date-format">Updated date format</label>
+        <input type="text" id="cfg-date-format" class="cfg-input" placeholder="empty hides the column" spellcheck="false">
+        <span id="cfg-date-preview" class="cfg-lbl"></span>
+      </div>
+      <div class="cfg-lbl">Tokens: YYYY YY MM DD HH H (24h) hh h (12h) mm ss A a — other text is literal</div>
+      <div class="cfg-sub">Colors</div>
+      <div id="cfg-colors-grid" class="cfg-colors-grid"></div>
+      <div class="cfg-row" style="margin-top:4px">
+        <button class="btn" id="cfg-colors-reset">Reset defaults</button>
+        <span class="cfg-lbl">colors and date format</span>
+      </div>
+    </div>
+  </div>
+  <div class="cfg-section">
+    <div class="cfg-hdr collapsed" data-target="cfg-io-body">Import / Export</div>
+    <div id="cfg-io-body" class="cfg-body hidden">
       <div class="cfg-row">
         <label class="cfg-lbl">Format</label>
         <select id="cfg-format" class="btn" style="padding:2px 6px">
@@ -291,48 +365,6 @@
         <input type="file" id="cfg-file-input" style="display:none" accept=".tree,.sql,.txt">
       </div>
       <div id="cfg-io-status"></div>
-    </div>
-  </div>
-  <div class="cfg-section">
-    <div class="cfg-hdr" data-target="cfg-display-body">Display</div>
-    <div id="cfg-display-body" class="cfg-body">
-      <div class="cfg-row">
-        <label class="cfg-lbl" for="cfg-date-format">Updated date format</label>
-        <input type="text" id="cfg-date-format" class="cfg-input" placeholder="empty hides the column" spellcheck="false">
-        <span id="cfg-date-preview" class="cfg-lbl"></span>
-      </div>
-      <div class="cfg-lbl">Tokens: YYYY YY MM DD HH H (24h) hh h (12h) mm ss A a — other text is literal</div>
-    </div>
-  </div>
-  <div class="cfg-section">
-    <div class="cfg-hdr" data-target="cfg-colors-body">Colors</div>
-    <div id="cfg-colors-body" class="cfg-body">
-      <div id="cfg-colors-grid" class="cfg-colors-grid"></div>
-      <div class="cfg-row" style="margin-top:4px">
-        <button class="btn" id="cfg-colors-reset">Reset defaults</button>
-      </div>
-    </div>
-  </div>
-  <div class="cfg-section">
-    <div class="cfg-hdr" data-target="cfg-tags-body">Tags</div>
-    <div id="cfg-tags-body" class="cfg-body hidden">
-      <div id="cfg-tag-list" class="tag-list"></div>
-      <div class="tag-new-row">
-        <input type="text" id="cfg-tag-name" placeholder="New tag name…">
-        <input type="color" id="cfg-tag-color" value="#7c9ef8">
-        <button class="btn" id="cfg-tag-add">Add</button>
-      </div>
-    </div>
-  </div>
-  <div class="cfg-section">
-    <div class="cfg-hdr" data-target="cfg-actions-body">Actions</div>
-    <div id="cfg-actions-body" class="cfg-body hidden">
-      <div id="cfg-action-list" class="action-list"></div>
-      <div class="cfg-row">
-        <button class="btn" id="cfg-action-new">＋ New action</button>
-        <button class="btn" id="cfg-action-run-all">▶ Run auto</button>
-        <span id="cfg-actions-status"></span>
-      </div>
     </div>
   </div>
 </div>

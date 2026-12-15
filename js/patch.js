@@ -67,7 +67,7 @@ function dropDescendants(map, index, id) {
 // Everything that affects a row's own markup
 const signature = n => JSON.stringify([
   n.node_type, n.title, n.url, n.favicon_url, n.note_text, n.relicons, n.updated_at, n.is_open,
-  n.is_saved, n.is_pinned, n.is_dup, n.in_last_boot, n.is_collapsed, n.child_count, n.tags,
+  n.is_saved, n.is_pinned, n.is_dup, n.in_marked_boot, n.is_collapsed, n.child_count, n.tags,
 ]);
 
 // ── DOM ranges (the tree is flat: rows, note rows, descendants in document order) ──

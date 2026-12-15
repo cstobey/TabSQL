@@ -1,10 +1,130 @@
-Allow the tree panel to scroll beyond the bottom so the last element can go up towards the top of the screen.
-I would like some vertical guidelines inside the indent well so counting/seeing indentation levels is easier (just a light, continous vertical line will do similar to how Sublime Text or VSCode show indentation).
-lets add an auto and manual backup. need options on where those can be stored. Need configs on how long to keep the backups. Might be nice to be able to bidirectionally sync backups so 2 computers have each other's trees? need feasiblity study.
-Delete rule is after x days... I wanted something on the order of seconds. might be nice to have both intervals, but only store the seconds one? need ideas on how to do that. Right now I am thining of having an interval INT field that stores the humand provided value, a units ENUM('Seconds','Minutes','Hours','Days') that stores the human units, and a generated column that converts that to seconds for the actual calculation in SQL (I thought about adding 'Months', but that gets messy unless I silently convert it to mean 30 days and I would rather be honest). 
-Run automatically for rules should be toggle-able in the list 
-deos search have a way to target tabs within a named window? something like an `in:` tag?
-need a Save rule that is basically the deletion action rule but instead of deleting, it closes and saves the tab. Will need updates to is_open to close or open tabs in the triggers if that is feasible.
-recently closed windows (like from a reboot) need to be flagged someway so I can find the windows that were opened before the reboot. Is this already done and, if not, what would it take to make that happen.
-drag and drop reordering/reparenting/nesting isn't working. Further, the order in the tree view should match the order in the Chrome tab where last thing to update wins (so, if I move a tab manually, the tree view reflects the new order and its children are reparented whereas, if I drag a tab in the tree view, the layout in chrome reflects that, including moving all the children with the root node I moved). It would be nice if this behavior was enforced in the triggers if possible. 
-rather than having both the backend and the frontend view process Chrome events, can we migrate to only the backend processing the events and then signaling the frontend through the socket we recently made to keep the backend alive longer.
+TabSQL TODO
+===========
+Effort: S < 1 hour, M a few hours, L days.
+Items below are the ones not yet done. Everything else from the earlier list is implemented
+(scroll past end, indent guides, `win:` search, save-and-close rule, delay units + timers,
+inline rule editor, last-session tracking + Search settings section).
+
+
+1. Backups (auto + manual, retention, optional two-computer sync)             [undecided; needs design]
+------------------------------------------------------------------------
+Goal: manual and automatic backups, choosable destination, retention settings, and
+possibly bidirectional sync so two computers have each other's trees.
+
+Manual backup / restore: feasible now (S). The SQL export and exec_raw import already exist
+(js/config.js export, background.js `exec_raw`). Needs a one-click "backup now" and a restore picker.
+
+Auto backup: the extension has three ways to write a file, each with a catch.
+  a. chrome.downloads (new "downloads" permission)
+       - writes only under the Downloads folder (subfolder allowed, e.g. TabSQL/backup-<date>.sql)
+       - chrome.downloads.removeFile can delete old backups, so retention by count/age works
+       - a service worker has no URL.createObjectURL; it would need a data: URL.
+         UNKNOWN: size ceiling for big DBs - test with a realistic export.
+  b. File System Access API (showDirectoryPicker)
+       - user-chosen folder (e.g. inside OneDrive/Dropbox), which also doubles as the sync transport
+       - the picker needs a visible extension page + a user click (not the worker)
+       - the handle can be stored in IndexedDB and used from the worker, but permission may need
+         re-granting after browser restart unless Chrome's persistent-permission grant applies.
+         UNKNOWN: verify before relying on it for unattended backups.
+  c. chrome.storage.sync: unusable (~100 KB cap).
+Scheduling: chrome.alarms is already in the manifest (bg-timers.js) - reuse the same alarm machinery.
+Config keys to add: backup_dir / destination, backup_interval_min, backup_keep_count, backup_keep_days.
+Back up on a transaction-safe snapshot (inside withDb) so a backup never captures half a settle.
+
+Bidirectional sync (L, risky). Blockers in the current schema:
+  - node.id is AUTOINCREMENT -> ids collide across machines. Needs a stable UUID column on
+    node, tag, action_rule (and node_tag/win_auto_tag keyed by UUID).
+  - chrome_id is machine-local; open/closed state is per machine.
+  - no tombstones for deletes -> need a delete log.
+  - updated_at ignores order_by, position, is_collapsed -> last-write-wins would lose reorders.
+  - parent_id must be remapped by UUID on import; cycle guards must still hold.
+  - decision needed: what does "open" mean for a window open on the other machine?
+Suggested path: ship one-way backup + restore first. Cheaper middle ground for sync: "import another
+machine's backup as a read-only/merged subtree" instead of true two-way merge.
+Open question from the user: "have to think about this more".
+
+
+2. Drag/drop is broken; tree order and Chrome tab order should be related                 [L]
+------------------------------------------------------------------------
+Wanted behaviour: last write wins.
+  - Move a tab in Chrome -> the tree reflects the new order, and its children are reparented
+    (existing "Chrome-initiated move" rule: only the moved node moves; children splice to its
+    former parent).
+  - Drag in the tree -> the Chrome strip follows, moving the node AND its open descendants.
+  - Ideally enforced in triggers.
+
+Current state (findings):
+  - Drag handlers exist and rows are draggable="true" (js/render.js, js/events.js ~209-300), but the
+    cause of "not working" is NOT confirmed. Add console.log in dragover/drop, or check devtools, to see
+    which event stops firing. Suspects: `content-visibility: auto` on .node, dragover early returns.
+  - Drop always APPENDS as last child (events.js drop handler). There is no before/after-sibling
+    positioning, so reordering among siblings cannot work even if everything else does.
+  - `move_node` (background.js) computes the Chrome target index as `pred.position + 1` where pred is the
+    previous *sibling*. That ignores the sibling's open descendants, which occupy the following strip
+    slots -> wrong index whenever the previous sibling has open children.
+  - Only a window parent is looked up (getWinChromeId); check behaviour when the target parent is a group
+    or folder.
+  - order_by and position are NOT related by any constraint or trigger. position is a mirror of the Chrome
+    tab index written by queueWindowPositions after events; order_by is the tree sibling order.
+    Handlers connect them case by case.
+
+Desired invariant: for a window, the open tabs in tree DFS order (order_by, saved/closed tabs skipped)
+equal the Chrome strip order (position). Saved/closed tabs may sit anywhere in the tree. treeTabOrder()
+in js/bg-rules.js already computes that DFS order, and chromeMoveIntoWin() already applies it with one move
+per tab - so the check is one SQL comparison and `position` becomes a derived, verifiable value.
+
+Implementation options:
+  A. Fix-the-bugs-first (M): add sibling-position drops (before/after/into), fix move_node's index to
+     account for descendants (reuse tabIndexFor/treeTabOrder), find the real drag failure. No triggers.
+  B. Trigger-driven (L), fits the existing queue + settle design:
+       tree -> Chrome: a trigger queues q_strip(win_id) when parent_id/order_by of an open tab changes;
+         settle runs a chromeMoveIntoWin-style reconcile (minimal moves; write back Chrome's clamped index).
+       Chrome -> tree: handlers set a `from_chrome` flag (like no_close) that suppresses the queue and writes
+         position/order_by directly. Whoever writes last wins, naturally.
+     Chrome constraints to respect: pinned tabs first, group tabs contiguous - the tree order may be
+     impossible, so Chrome clamps and the clamped index must be written back.
+     Echo suppression (movingTabIds, single-use sentinel) must keep working: one move per tab.
+  Recommendation: do A first; move to B only if raw-SQL UPDATEs of parent_id/order_by should move live tabs
+  (currently a documented limit).
+
+
+3. Move focus state into the database; sidebar stops listening to Chrome                    [M]
+------------------------------------------------------------------------
+Goal: only the background handles Chrome events and signals the sidebar over the existing `sidebar` port.
+Today the sidebar still listens to exactly two events (js/events.js): tabs.onActivated and
+windows.onFocusChanged, for the focus highlight (js/focus.js, state.focusState); structural events are already
+backend-only.
+
+Design: a TEMP table, not a persistent column. Focus is transient; a persistent column would cost an
+IndexedDB commit on every tab switch and be stale after a worker restart. TEMP tables (temp_store=memory)
+are connection-local, so changes should not flush pages (ASSUMPTION: confirm no IDB write happens when only
+TEMP tables change).
+Steps:
+  1. TEMP TABLE focus(node_id PRIMARY KEY, kind)   -- kind: 'tab' (active in its window) | 'win' (focused)
+  2. Worker handles onActivated / onFocusChanged under withDb and rewrites the affected rows.
+  3. A trigger on focus inserts into `dirty` so the existing change push (takeChanges/onDbChanges) reaches
+     the sidebar and patch.js re-renders just those rows.
+  4. get_tree / get_rows (TREE_COLS in background.js) join it to give is_active / is_focused.
+  5. render.js adds the focus-active class from those columns; patch.js `signature` includes them.
+  6. initialize() repopulates the table from chrome.windows.getAll / tabs.query (also covers worker restarts).
+  7. Delete js/focus.js, syncFocusState, and the two listeners in events.js; tree.js boot sequence drops
+     syncFocusState.
+Side benefits: queryable from the SQL panel (SELECT * FROM focus); a search term such as `is:active` becomes
+possible.
+Watch for: a focus change is not a DB change, so it needs its own path through withDb/settle (or a direct
+push) - make sure it does not run an IndexedDB commit for nothing.
+
+
+4. Verify in Chrome (implemented this session, never run)
+------------------------------------------------------------------------
+No JS runtime was available, so only the Python SQL tests (106) ran. Check by hand:
+  - `win:"My Window"` search, `title:"a b"` quoted values; unclosed quote falls back to a bare term.
+  - save_close rule: closes the tab, row stays saved + closed, onTabRemoved does nothing; delay gate applies.
+  - Delay timers: setTimeout path (< 30s), alarm path (>= 30s), re-arming after a service-worker restart,
+    after rule save/delete, and after raw SQL. Confirm chrome.alarms really clamps to 30s here.
+  - Rule editor: opens under its row; the unit select + generated delay_secs migration on an existing DB.
+  - Browserrestart: runtime.onStartup sets bgState.browserStarted before initialize() reads it (assumed
+    from event ordering, not verified). A real restart should create a boot row, mark open tabs and open named
+    windows saved (updated_at unchanged), and tint the date gutter green; an extension reload should do none of that.
+  - Settings panel: section order/collapse state, session picker counts refresh on reload/reconnect/panel
+    open/change pushes, "Reset defaults" resets colors and date format, `boot:` searches.

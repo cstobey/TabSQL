@@ -6,12 +6,21 @@ import { onPush } from './js/db-api.js';
 import { applyChanges } from './js/patch.js';
 import { syncFocusState } from './js/focus.js';
 import { loadQuickQueries, loadSqlSchema, runSQL, sqlQuickEl, sqlEditor } from './js/sql-panel.js';
-import { loadTheme, buildColorGrid, loadDateFormat } from './js/config.js';
+import { loadTheme, buildColorGrid, loadDateFormat, loadBootPicker } from './js/config.js';
 import './js/events.js';
 import './js/tags.js';
 import './js/actions-cfg.js';
 
-onPush(applyChanges, load);
+// Counts in the Search section's session picker drift as tabs are deleted, so refresh
+// it on reload, reconnect, and (debounced) on change pushes while the panel is open.
+let pickerTimer = null;
+const refreshPicker = () => {
+  clearTimeout(pickerTimer);
+  pickerTimer = setTimeout(() => {
+    if (!document.getElementById('config-panel').classList.contains('hidden')) loadBootPicker().catch(console.error);
+  }, 1000);
+};
+onPush(msg => { applyChanges(msg); refreshPicker(); }, async () => { await load(); refreshPicker(); });
 Promise.all([loadDateFormat(), syncFocusState(), loadTags()]).catch(console.error).finally(load);
 
 loadQuickQueries().then(() => {
@@ -25,3 +34,4 @@ loadQuickQueries().then(() => {
 loadSqlSchema().catch(console.error);
 
 loadTheme().then(theme => buildColorGrid(theme)).catch(console.error);
+loadBootPicker().catch(console.error);

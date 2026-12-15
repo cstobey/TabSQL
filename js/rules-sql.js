@@ -117,7 +117,11 @@ export const SCHEMA_SQL = `
     boot_id INTEGER NOT NULL REFERENCES boot(id) ON DELETE CASCADE,
     node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
     PRIMARY KEY (boot_id, node_id)
-  ) WITHOUT ROWID;`;
+  ) WITHOUT ROWID;
+  CREATE TRIGGER IF NOT EXISTS boot_node_gc AFTER DELETE ON boot_node
+  BEGIN
+    DELETE FROM boot WHERE id = OLD.boot_id AND NOT EXISTS (SELECT 1 FROM boot_node WHERE boot_id = OLD.boot_id);
+  END;`;
 
 // One-time, for action_rule tables created before delays had their own columns:
 // delay_days moves out of the config JSON. applySchema runs it only when delay_secs is
@@ -131,14 +135,6 @@ export const ACTION_DELAY_MIGRATION_SQL = `
   UPDATE action_rule SET delay_value = MAX(0, CAST(COALESCE(json_extract(config, '$.delay_days'), 0) AS INTEGER)),
                          config = json_remove(config, '$.delay_days')
     WHERE json_valid(config);`;
-
-// Browser restart detected (initialize, before every chrome_id is nulled): records what
-// was open at shutdown. "Last session" = the newest boot's nodes. No boot row when
-// nothing was open, so a restart with an empty browser doesn't hide the previous one.
-export const BOOT_SNAPSHOT_SQL = `
-  INSERT INTO boot DEFAULT VALUES;
-  INSERT INTO boot_node SELECT (SELECT MAX(id) FROM boot), id FROM node WHERE chrome_id IS NOT NULL;
-  DELETE FROM boot WHERE id = (SELECT MAX(id) FROM boot) AND NOT EXISTS (SELECT 1 FROM boot_node WHERE boot_id = boot.id);`;
 
 // The former single 'session' root is gone; its children become roots
 export const SESSION_MIGRATION_SQL = `
@@ -184,6 +180,28 @@ export const NODE_TOUCH_SQL = `
   BEGIN
     UPDATE node SET updated_at = datetime('now') WHERE id = NEW.id;
   END;`;
+
+// Keeps the newest config.boot_keep boots (default 20, minimum 1).
+export const BOOT_PRUNE_SQL = `
+  DELETE FROM boot WHERE id NOT IN (
+    SELECT id FROM boot ORDER BY id DESC
+    LIMIT MAX(1, COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key='boot_keep'), 20)));`;
+
+// Browser *restart* detected (initialize, before every chrome_id is nulled; never for an
+// extension reload): records what was open at shutdown — "last session" is the newest
+// boot's nodes; no boot row when nothing was open — and saves every open tab and every open *named* window (title set by the user or a move rule; unnamed windows stay disposable), so the
+// stale-tab cleanup in resync can't delete a session's unsaved tabs before restore
+// adoption re-attaches them. node_touch is dropped around the save so updated_at keeps
+// the real last-change time (adoption anchors and delete-rule delays read it).
+export const BOOT_SNAPSHOT_SQL = `
+  INSERT INTO boot DEFAULT VALUES;
+  INSERT INTO boot_node SELECT (SELECT MAX(id) FROM boot), id FROM node WHERE chrome_id IS NOT NULL;
+  DELETE FROM boot WHERE id = (SELECT MAX(id) FROM boot) AND NOT EXISTS (SELECT 1 FROM boot_node WHERE boot_id = boot.id);
+  ${BOOT_PRUNE_SQL}
+  DROP TRIGGER IF EXISTS node_touch;
+  UPDATE node SET is_saved=1 WHERE is_saved=0 AND chrome_id IS NOT NULL
+    AND (node_type='tab' OR (node_type='win' AND COALESCE(title, '') != ''));
+  ${NODE_TOUCH_SQL}`;
 
 // ── Change feed for the sidebar (TEMP) ───────────────────────────────────────
 // Records which node rows the sidebar must re-read: rows whose rendered columns

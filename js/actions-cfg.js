@@ -9,7 +9,7 @@ export async function loadCfgActions() {
   const list  = document.getElementById('cfg-action-list');
 
   if (!rules.length) {
-    list.innerHTML = '<div style="font-size:11px;color:var(--muted)">No actions yet</div>';
+    list.innerHTML = '<div class="cfg-empty" style="font-size:11px;color:var(--muted)">No actions yet</div>';
     return;
   }
 
@@ -39,6 +39,37 @@ export async function loadCfgActions() {
         </div>
       </div>`;
   }).join('');
+
+  // Drag rows to reorder; position decides the order auto rules run in.
+  let dragRow = null;
+  const clearMarks = () => list.querySelectorAll('.drop-before, .drop-after').forEach(el => el.classList.remove('drop-before', 'drop-after'));
+  list.querySelectorAll('.action-row').forEach(row => {
+    row.draggable = true;
+    row.addEventListener('dragstart', e => {
+      dragRow = row;
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', row.dataset.ruleId);
+      setTimeout(() => row.classList.add('dragging'), 0);
+    });
+    row.addEventListener('dragend', () => { dragRow = null; row.classList.remove('dragging'); clearMarks(); });
+    row.addEventListener('dragover', e => {
+      if (!dragRow || dragRow === row) return;
+      e.preventDefault();
+      const r = row.getBoundingClientRect();
+      const after = e.clientY > r.top + r.height / 2;
+      clearMarks();
+      row.classList.add(after ? 'drop-after' : 'drop-before');
+    });
+    row.addEventListener('drop', async e => {
+      if (!dragRow || dragRow === row) return;
+      e.preventDefault();
+      if (row.classList.contains('drop-after')) row.after(dragRow); else row.before(dragRow);
+      clearMarks();
+      const ids = [...list.querySelectorAll('.action-row')].map(r => +r.dataset.ruleId);
+      await db.send('reorder_action_rules', { ids });
+      await loadCfgActions();
+    });
+  });
 
   list.querySelectorAll('.ar-run').forEach(btn => {
     btn.addEventListener('click', async () => {
@@ -131,7 +162,7 @@ function showActionEditor(existing) {
   container.innerHTML = editorHtml;
   list.querySelector('#action-editor-form')?.parentElement.remove();
   const row = existing && list.querySelector(`.action-row[data-rule-id="${existing.id}"]`);
-  if (row) row.after(container); else list.prepend(container);
+  if (row) row.after(container); else { list.querySelector('.cfg-empty')?.remove(); list.append(container); }
 
   function updateVisibility() {
     const type = document.getElementById('ae-type').value;

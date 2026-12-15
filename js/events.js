@@ -6,6 +6,7 @@ import { load, render, noteRowHtml, actionsHtml } from './render.js';
 import { openTagPicker } from './tags.js';
 import { loadCfgTags } from './tags.js';
 import { loadCfgActions } from './actions-cfg.js';
+import { loadBootPicker } from './config.js';
 
 const treeEl = document.getElementById('tree');
 
@@ -312,6 +313,7 @@ document.getElementById('btn-refresh').addEventListener('click', async () => {
   const r = await db.resync(true);
   await syncFocusState();
   await load();
+  loadBootPicker().catch(console.error);
   if (r?.merged) setStatus(`Merged ${r.merged} duplicate window${r.merged !== 1 ? 's' : ''} · ${document.getElementById('status').textContent}`);
 });
 

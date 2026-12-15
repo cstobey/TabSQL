@@ -1,7 +1,7 @@
 import { state } from './state.js';
 import { db } from './db-api.js';
-import { escHtml, formatDate } from './helpers.js';
-import { render } from './render.js';
+import { escHtml, formatDate, parseTs } from './helpers.js';
+import { render, load } from './render.js';
 
 export const COLOR_VARS = [
   { prop: '--bg',        label: 'Background',       def: '#1e1e2e' },
@@ -53,7 +53,7 @@ export function buildColorGrid(theme) {
     const val = theme[cv.prop] ?? cv.def;
     const row = document.createElement('div');
     row.className = 'cfg-color-row';
-    row.innerHTML = `<label>${cv.label}</label><input type="color" data-prop="${cv.prop}" value="${val}">`;
+    row.innerHTML = `<input type="color" data-prop="${cv.prop}" value="${val}"><label>${cv.label}</label>`;
     grid.appendChild(row);
   });
   grid.querySelectorAll('input[type=color]').forEach(inp => {
@@ -66,6 +66,7 @@ export function buildColorGrid(theme) {
 
 // ── Date format (config key date_format; '' hides the column) ────────────────
 
+const DEFAULT_DATE_FORMAT = 'MM-DD h:mm A';
 const dateFmtEl = document.getElementById('cfg-date-format');
 
 // Sizes the .upd column to the widest rendering of the format (two-digit month, day
@@ -95,7 +96,51 @@ dateFmtEl.addEventListener('input', () => {
 });
 
 document.getElementById('btn-config').addEventListener('click', () => {
-  document.getElementById('config-panel').classList.toggle('hidden');
+  const hidden = document.getElementById('config-panel').classList.toggle('hidden');
+  if (!hidden) loadBootPicker().catch(console.error);
+});
+
+// ── Search section: restart sessions ─────────────────────────────────────────
+// config.marked_boot picks which session tints the date gutter: '' = newest, '0' = none,
+// else a boot id. config.boot_keep caps how many sessions are retained.
+
+const bootEl = document.getElementById('cfg-boot');
+const bootKeepEl = document.getElementById('cfg-boot-keep');
+
+export async function loadBootPicker() {
+  const [br, cr] = await Promise.all([db.send('get_boots'), db.send('get_config')]);
+  const vals = cr?.values ?? {};
+  const rows = br?.rows ?? [];
+  bootEl.innerHTML = '<option value="">Last session (auto)</option><option value="0">None</option>'
+    + rows.map(r => {
+      const d = parseTs(r.started_at);
+      return `<option value="${r.id}">#${r.id} ${escHtml(d ? formatDate(d, 'YYYY-MM-DD h:mm A') : '')} · ${r.wins ?? 0} win, ${r.tabs ?? 0} tabs</option>`;
+    }).join('');
+  const marked = vals.marked_boot ?? '';
+  bootEl.value = [...bootEl.options].some(o => o.value === marked) ? marked : '';
+  bootKeepEl.value = vals.boot_keep ?? 20;
+}
+
+bootEl.addEventListener('change', async () => {
+  await db.send('set_config', { key: 'marked_boot', value: bootEl.value });
+  await load();
+});
+
+document.getElementById('cfg-boot-filter').addEventListener('click', () => {
+  if (bootEl.value === '0') return;
+  const search = document.getElementById('search');
+  search.value = `boot:${bootEl.value || 'last'}`;
+  search.dispatchEvent(new Event('input'));
+});
+
+let bootKeepTimer = null;
+bootKeepEl.addEventListener('input', () => {
+  clearTimeout(bootKeepTimer);
+  bootKeepTimer = setTimeout(async () => {
+    const n = Math.max(1, Math.trunc(+bootKeepEl.value) || 20);
+    await db.send('set_config', { key: 'boot_keep', value: String(n) });
+    await loadBootPicker();
+  }, 500);
 });
 
 document.getElementById('cfg-colors-reset').addEventListener('click', async () => {
@@ -104,8 +149,12 @@ document.getElementById('cfg-colors-reset').addEventListener('click', async () =
     document.documentElement.style.setProperty(cv.prop, cv.def);
     entries[`color_${cv.prop}`] = cv.def;
   });
+  entries.date_format = DEFAULT_DATE_FORMAT;
   await db.send('set_config', { entries });
   buildColorGrid(Object.fromEntries(COLOR_VARS.map(cv => [cv.prop, cv.def])));
+  dateFmtEl.value = DEFAULT_DATE_FORMAT;
+  applyDateFormat(DEFAULT_DATE_FORMAT);
+  await render(state.allNodes, document.getElementById('search').value.trim());
 });
 
 // ── Import / Export ───────────────────────────────────────────────────────────

@@ -4,7 +4,7 @@ import {
   getWinChromeId, getRecursiveOpenChildren, renumberOrderBy, rowsModified, NEXT_ROOT_ORDER,
   winSubtree, TREE_STATS_SQL, onDbChanges, winRect, winBounds,
 } from './js/bg-db.js';
-import { seg } from './js/rules-sql.js';
+import { seg, BOOT_PRUNE_SQL } from './js/rules-sql.js';
 import { executeActionRule, applyAutoRules, chromeMoveIntoWin, invalidateAutoRules } from './js/bg-rules.js';
 import { initialize, resync, dedupeWindows, cascadeChildrenToChrome, graftTabs, updateBadge } from './js/bg-sync.js';
 import './js/bg-popup.js';
@@ -23,7 +23,9 @@ const TREE_COLS = `n.id, n.parent_id, n.node_type, n.is_collapsed, n.is_open, n.
   n.order_by, n.chrome_id, n.title, n.url, n.favicon_url, n.note_text, n.relicons, n.updated_at,
   (SELECT COUNT(*) FROM node c WHERE c.parent_id = n.id) AS child_count,
   EXISTS (SELECT 1 FROM node d WHERE d.url = n.url AND d.id != n.id) AS is_dup,
-  EXISTS (SELECT 1 FROM boot_node b WHERE b.node_id = n.id AND b.boot_id = (SELECT MAX(id) FROM boot)) AS in_last_boot,
+  EXISTS (SELECT 1 FROM boot_node b WHERE b.node_id = n.id AND b.boot_id =
+    COALESCE((SELECT CASE WHEN value GLOB '[0-9]*' THEN CAST(value AS INTEGER) END FROM config WHERE key='marked_boot'),
+      (SELECT MAX(id) FROM boot))) AS in_marked_boot,
   (SELECT json_group_array(json_object('id', t.id, 'name', t.name, 'color', t.color))
      FROM node_tag nt JOIN tag t ON t.id = nt.tag_id WHERE nt.node_id = n.id) AS tags`;
 
@@ -432,6 +434,16 @@ async function handleMessage(cmd, payload) {
       return { ok: true, id: newId };
     }
 
+    // ids in their new display order; auto rules run in this order too
+    case 'reorder_action_rules': {
+      const json = JSON.stringify((payload.ids ?? []).map(Number).filter(Number.isInteger));
+      invalidateAutoRules();
+      await sqlRun(
+        `UPDATE action_rule SET position = (SELECT CAST(j.key AS INTEGER) FROM json_each(?) j WHERE j.value = action_rule.id)
+         WHERE id IN (SELECT value FROM json_each(?))`, [json, json]);
+      return { ok: true };
+    }
+
     case 'delete_action_rule':
       invalidateAutoRules();
       refreshRuleTimers();
@@ -559,6 +571,13 @@ async function handleMessage(cmd, payload) {
       return { ok: true, count: rows.length };
     }
 
+    // Restart sessions, newest first, for the Search section's picker
+    case 'get_boots':
+      return { ok: true, rows: await sqlQuery(`
+        SELECT b.id, b.started_at, SUM(n.node_type='win') AS wins, SUM(n.node_type='tab') AS tabs
+        FROM boot b JOIN boot_node bn ON bn.boot_id = b.id JOIN node n ON n.id = bn.node_id
+        GROUP BY b.id ORDER BY b.id DESC`) };
+
     // ── Config k/v ───────────────────────────────────────────────────────────
     case 'get_config': {
       if (payload.key) {
@@ -572,6 +591,7 @@ async function handleMessage(cmd, payload) {
       const kv = Object.entries(entries);
       if (kv.length) {
         await sqlRun(`INSERT OR REPLACE INTO config (key, value) VALUES ${kv.map(() => '(?,?)').join(',')}`, kv.flat());
+        if (kv.some(([k]) => k === 'boot_keep')) await sqlExec(BOOT_PRUNE_SQL);
       }
       return { ok: true };
     }
