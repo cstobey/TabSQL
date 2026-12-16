@@ -1,8 +1,8 @@
 import {
   sqlQuery, sqlRun, sqlExec, sqlInsert, rowsModified, withFlag,
   buildSearchWhere, renumberOrderBy, bgState, NEXT_ROOT_ORDER, winSubtree, winRect, winBounds,
+  treeTabOrder, treePlacement,
 } from './bg-db.js';
-import { seg } from './rules-sql.js';
 
 // Fills TEMP TABLE tmp_rule_match(id) with node ids matching the rule condition.
 // SQL conditions must yield an `id` column; a failing condition matches nothing.
@@ -46,18 +46,6 @@ async function resolveTargetWin(cfg) {
      VALUES ('win', ?, 0, 1, NULL, ${NEXT_ROOT_ORDER})`,
     [cfg.window_name]
   );
-}
-
-// Open tab chrome ids under a win node in DFS tree order, not descending into nested wins.
-async function treeTabOrder(winId) {
-  return (await sqlQuery(`
-    WITH RECURSIVE d(id, node_type, is_open, chrome_id, path) AS (
-      SELECT id, node_type, is_open, chrome_id, ${seg('order_by')} FROM node WHERE parent_id=?
-      UNION ALL
-      SELECT n.id, n.node_type, n.is_open, n.chrome_id, d.path || '/' || ${seg('n.order_by')}
-      FROM node n JOIN d ON n.parent_id = d.id WHERE d.node_type != 'win'
-    ) SELECT chrome_id FROM d WHERE node_type='tab' AND is_open=1 AND chrome_id IS NOT NULL ORDER BY path`,
-    [winId])).map(r => r.chrome_id);
 }
 
 // Chrome-moves open tabs into the win node's window so the tab strip follows the
@@ -108,6 +96,64 @@ export async function chromeMoveIntoWin(winId, tabChromeIds) {
       if (at >= 0) cur.splice(at, 0, cid);
     }
   }
+  await syncTabGroups(winChromeId, ids);
+}
+
+// Chrome group membership follows the tree: each tab joins its nearest live group ancestor
+// below the window, or leaves its group when it has none. A group node whose Chrome group
+// is gone or in another window (the group itself was moved, or emptied by the moves above)
+// gets a new Chrome group here, and the node is rebound before the old group's onRemoved
+// runs, so that can't delete it. The resulting onUpdated/onMoved echoes find the tree
+// already agreeing (chromeReparentTab) and change nothing.
+async function syncTabGroups(winChromeId, tabChromeIds) {
+  const live = new Map((await chrome.tabs.query({ windowId: winChromeId }).catch(() => [])).map(t => [t.id, t.groupId]));
+  const want = new Map();  // group node id | null → tab chrome ids
+  for (const cid of tabChromeIds) {
+    if (!live.has(cid)) continue;
+    const nodeId = (await sqlQuery(`SELECT id FROM node WHERE node_type='tab' AND chrome_id=?`, [cid]))[0]?.id;
+    if (nodeId == null) continue;
+    const gid = (await treePlacement(nodeId))?.group_id ?? null;
+    want.set(gid, [...want.get(gid) ?? [], cid]);
+  }
+  for (const [gid, tabs] of want) {
+    if (gid == null) {
+      const grouped = tabs.filter(t => live.get(t) !== -1);
+      if (grouped.length) await chrome.tabs.ungroup(grouped).catch(() => {});
+      continue;
+    }
+    const g = (await sqlQuery(`SELECT chrome_id, title, color_active, is_collapsed FROM node WHERE id=?`, [gid]))[0];
+    const cg = await chrome.tabGroups.get(g.chrome_id).catch(() => null);
+    if (cg?.windowId === winChromeId) {
+      const loose = tabs.filter(t => live.get(t) !== g.chrome_id);
+      if (loose.length) await chrome.tabs.group({ groupId: g.chrome_id, tabIds: loose }).catch(() => {});
+      continue;
+    }
+    const newId = await chrome.tabs.group({ tabIds: tabs, createProperties: { windowId: winChromeId } }).catch(() => null);
+    if (newId == null) continue;
+    await sqlRun(`UPDATE node SET chrome_id=? WHERE id=?`, [newId, gid]);
+    await chrome.tabGroups.update(newId, {
+      title: g.title ?? '', collapsed: !!g.is_collapsed, ...(g.color_active ? { color: g.color_active } : {}),
+    }).catch(() => {});
+  }
+}
+
+// TabSQL-side move (tree drag): the node's open tabs — itself and its descendants, not
+// crossing nested wins — follow the tree into the strip of their tree window and its
+// groups. A closed target window is reopened only when the moved subtree has open tabs, and
+// only around them — its saved tabs stay closed; moving closed/saved nodes leaves it closed.
+// A node left outside any window stays where it is in Chrome (divergence is legal).
+export async function syncStripToTree(nodeId) {
+  const p = await treePlacement(nodeId);
+  if (!p?.win_id) return;
+  const tabIds = (await sqlQuery(`
+    WITH RECURSIVE s(id, node_type) AS (
+      SELECT id, node_type FROM node WHERE id=? AND node_type != 'win'
+      UNION ALL
+      SELECT n.id, n.node_type FROM node n JOIN s ON n.parent_id = s.id WHERE s.node_type != 'win'
+    ) SELECT n.chrome_id FROM s JOIN node n ON n.id = s.id
+      WHERE n.node_type='tab' AND n.is_open=1 AND n.chrome_id IS NOT NULL`,
+    [nodeId])).map(r => r.chrome_id);
+  await chromeMoveIntoWin(p.win_id, tabIds);
 }
 
 // Drops matches that changed more recently than the rule's delay (delay_secs is the

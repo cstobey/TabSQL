@@ -1,12 +1,12 @@
 import {
   ensureDb, withDb, withFlag, onSettle, ensureRuleTriggers, sqlQuery, sqlRun, sqlInsert, sqlExec, inTransaction,
   buildSearchWhere, DEFAULT_QUICK_QUERIES, bgState,
-  getWinChromeId, getRecursiveOpenChildren, renumberOrderBy, rowsModified, NEXT_ROOT_ORDER,
+  getRecursiveOpenChildren, renumberOrderBy, rowsModified, NEXT_ROOT_ORDER,
   winSubtree, TREE_STATS_SQL, onDbChanges, winRect, winBounds,
 } from './js/bg-db.js';
-import { seg, BOOT_PRUNE_SQL } from './js/rules-sql.js';
-import { executeActionRule, applyAutoRules, chromeMoveIntoWin, invalidateAutoRules } from './js/bg-rules.js';
-import { initialize, resync, dedupeWindows, cascadeChildrenToChrome, graftTabs, updateBadge } from './js/bg-sync.js';
+import { seg, BOOT_PRUNE_SQL, STRANDS_TABS_SQL } from './js/rules-sql.js';
+import { executeActionRule, applyAutoRules, chromeMoveIntoWin, syncStripToTree, invalidateAutoRules } from './js/bg-rules.js';
+import { initialize, resync, dedupeWindows, graftTabs, updateBadge, reconcileTreeToStrip } from './js/bg-sync.js';
 import './js/bg-popup.js';
 import { refreshRuleTimers, refreshIfDelayed } from './js/bg-timers.js';
 
@@ -44,6 +44,11 @@ async function tabIndexFor(winId, nodeId) {
       WHERE node_type='tab' AND is_open=1 AND chrome_id IS NOT NULL AND path < (SELECT path FROM d WHERE id=:id)
       ORDER BY path DESC LIMIT 1), 0) AS idx`,
     { ':win': winId, ':id': nodeId }))[0].idx;
+}
+
+// Tabs must live inside a window (STRANDS_TABS_SQL)
+async function wouldStrandTabs(id, parentId) {
+  return !!(await sqlQuery(STRANDS_TABS_SQL, { ':pid': parentId, ':id': id }))[0].strand;
 }
 
 // ---------------------------------------------------------------------------
@@ -114,41 +119,23 @@ async function handleMessage(cmd, payload) {
           [JSON.stringify((payload.ids ?? []).map(Number))]),
       };
 
-    // TabSQL-initiated move: the whole subtree follows in Chrome (cascade). The node
+    // TabSQL-initiated move: the node's open tabs and open descendants follow in Chrome
+    // (strip order = tree DFS order, group membership from the tree). The node
     // slots in just before the sibling holding the requested order_by; renumber packs
     // the fractional slot back to integers on both affected parents. updated_at is set
     // explicitly because node_touch ignores same-parent order_by-only changes.
     case 'move_node': {
       const { id: mnId, order_by: mnOb } = payload;
       const mnPid = payload.parent_id ?? null;
+      // the sidebar asks whether to wrap it in a new window (move_to_new_window) instead
+      if (await wouldStrandTabs(mnId, mnPid)) return { ok: true, needsWindow: true };
       const oldPid = (await sqlQuery(`SELECT parent_id FROM node WHERE id=?`, [mnId]))[0]?.parent_id;
       await sqlRun(
         `UPDATE node SET parent_id=?, order_by=? - 0.5, updated_at=datetime('now') WHERE id=?`,
         [mnPid, mnOb, mnId]
       );
       await renumberOrderBy([mnPid, oldPid]);
-      const mnRow = (await sqlQuery(`SELECT chrome_id, is_open FROM node WHERE id=?`, [mnId]))[0];
-      if (mnRow?.is_open && mnRow?.chrome_id) {
-        const winChromeId = await getWinChromeId(mnPid);
-        if (winChromeId) {
-          const pred = (await sqlQuery(
-            `SELECT position FROM node
-             WHERE parent_id=? AND is_open=1 AND chrome_id IS NOT NULL AND id!=?
-               AND order_by < (SELECT order_by FROM node WHERE id=?)
-             ORDER BY order_by DESC LIMIT 1`,
-            [mnPid, mnId, mnId]
-          ))[0];
-          const parent = (await sqlQuery(`SELECT node_type, position FROM node WHERE id=?`, [mnPid]))[0];
-          const targetIdx = pred ? pred.position + 1
-                          : parent?.node_type === 'win' ? 0
-                          : (parent?.position ?? 0) + 1;
-          bgState.movingTabIds.set(mnRow.chrome_id, Date.now());
-          try {
-            await chrome.tabs.move(mnRow.chrome_id, { windowId: winChromeId, index: targetIdx });
-            await cascadeChildrenToChrome(mnId, targetIdx + 1, winChromeId);
-          } catch {}
-        }
-      }
+      await syncStripToTree(mnId);
       return { ok: true };
     }
 
@@ -518,10 +505,12 @@ async function handleMessage(cmd, payload) {
       return { ok: true, moved: tabs.length };
     }
 
-    // Moves a node's subtree under a fresh root-level win node. Its open tabs (DFS
-    // order) follow in Chrome into a new window built around the first; closed ones
-    // stay closed. Live Chrome groups in the subtree drop their chrome identity first
-    // (becoming plain folders) so the emptied group's onRemoved can't delete them.
+    // Moves a node's subtree under a fresh win node — root level at the end, or at
+    // { parent_id, order_by } (a tree drop, same slot semantics as move_node). Its open
+    // tabs (DFS order) follow in Chrome into a new window built around the first; closed
+    // ones stay closed, and with none open the window is a saved closed one. Live Chrome
+    // groups in the subtree drop their chrome identity first (becoming plain folders) so
+    // the emptied group's onRemoved can't delete them.
     case 'move_to_new_window': {
       const id = Math.trunc(+payload.id);
       const src = (await sqlQuery(`SELECT parent_id, node_type, is_open, chrome_id FROM node WHERE id=?`, [id]))[0];
@@ -530,9 +519,13 @@ async function handleMessage(cmd, payload) {
         ...(src.node_type === 'tab' && src.is_open && src.chrome_id ? [src.chrome_id] : []),
         ...(await getRecursiveOpenChildren(id)).map(t => t.chrome_id),
       ];
+      const placed = 'parent_id' in payload;
+      const winPid = placed ? payload.parent_id ?? null : null;
       const winId = await sqlInsert(
-        `INSERT INTO node (node_type, is_open, is_saved, parent_id, order_by) VALUES ('win',0,?,NULL,${NEXT_ROOT_ORDER})`,
-        [tabIds.length ? 0 : 1]
+        placed
+          ? `INSERT INTO node (node_type, is_open, is_saved, parent_id, order_by) VALUES ('win',0,?,?,? - 0.5)`
+          : `INSERT INTO node (node_type, is_open, is_saved, parent_id, order_by) VALUES ('win',0,?,NULL,${NEXT_ROOT_ORDER})`,
+        placed ? [tabIds.length ? 0 : 1, winPid, payload.order_by] : [tabIds.length ? 0 : 1]
       );
       await sqlRun(`UPDATE node SET parent_id=?, order_by=0 WHERE id=?`, [winId, id]);
       await sqlRun(`
@@ -540,7 +533,7 @@ async function handleMessage(cmd, payload) {
         WHERE node_type='group' AND chrome_id IS NOT NULL AND id IN (
           WITH RECURSIVE d(id) AS (SELECT ? UNION ALL SELECT n.id FROM node n JOIN d ON n.parent_id = d.id)
           SELECT id FROM d)`, [id]);
-      await renumberOrderBy([src.parent_id]);
+      await renumberOrderBy([src.parent_id, winPid]);
       await chromeMoveIntoWin(winId, tabIds);
       return { ok: true, moved: tabIds.length };
     }
@@ -609,7 +602,7 @@ async function handleMessage(cmd, payload) {
       await resync();
       if (!payload?.dedupe) return { ok: true };
       const merged = await dedupeWindows();
-      if (merged) await renumberOrderBy();
+      if (merged) { await renumberOrderBy(); await reconcileTreeToStrip(); }
       return { ok: true, merged };
     }
 

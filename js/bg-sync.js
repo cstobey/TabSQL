@@ -1,9 +1,9 @@
 import {
   ensureDb, withDb, withFlag, sqlQuery, sqlRun, sqlInsert, sqlExec,
-  bgState, getRecursiveOpenChildren, getWinChromeId,
+  bgState, getWinChromeId, treeTabOrder, treePlacement,
   renumberOrderBy, rowsModified, cfgNum, NEXT_ROOT_ORDER, winSubtree, MOVE_SENTINEL_TTL_MS, winRect,
 } from './bg-db.js';
-import { SPLICE_OUT_DOOMED_SQL, BOOT_SNAPSHOT_SQL } from './rules-sql.js';
+import { SPLICE_OUT_DOOMED_SQL, BOOT_SNAPSHOT_SQL, NODE_TOUCH_SQL } from './rules-sql.js';
 
 async function nodeDbId(chromeId, type) {
   return (await sqlQuery(
@@ -99,16 +99,20 @@ chrome.windows.onBoundsChanged.addListener(win => {
   }, 300);
 });
 
-// ── Cascade helper (TabSQL-initiated moves follow the tree: descendants come along) ──
-
-export async function cascadeChildrenToChrome(nodeId, startIndex, windowId) {
-  const children = await getRecursiveOpenChildren(nodeId);
-  let idx = startIndex;
-  for (const child of children) {
-    bgState.movingTabIds.set(child.chrome_id, Date.now());
-    try { await chrome.tabs.move(child.chrome_id, { windowId, index: idx }); } catch {}
-    idx++;
-  }
+// True when the tree already implies Chrome's placement of the tab: same window, same live
+// group, same preceding open tab in tree DFS order. Echoes of our own moves/groupings then
+// change nothing in whatever order Chrome fires them, and so do strip drags the tree
+// already reflects.
+async function treeAgrees(nodeId, tab) {
+  const p = await treePlacement(nodeId);
+  if (!p?.win_id || p.win_chrome_id !== tab.windowId || p.group_chrome_id !== tab.groupId) return false;
+  const order = await treeTabOrder(p.win_id);
+  const inTree = new Set(order);
+  const strip = (await chrome.tabs.query({ windowId: tab.windowId }).catch(() => []))
+    .map(t => t.id).filter(id => inTree.has(id));
+  const prevOf = list => { const i = list.indexOf(tab.id); return i < 0 ? undefined : list[i - 1] ?? null; };
+  const prev = prevOf(order);
+  return prev !== undefined && prev === prevOf(strip);
 }
 
 // Chrome-initiated relocation of one tab (drag in the tab strip, cross-window drag,
@@ -126,6 +130,7 @@ async function chromeReparentTab(tabChromeId) {
   if (!node) return;
   let tab;
   try { tab = await chrome.tabs.get(tabChromeId); } catch { return; }
+  if (await treeAgrees(node.id, tab)) { await syncWindowPositions(tab.windowId); return; }
   const newPid = (tab.groupId !== -1 ? await nodeDbId(tab.groupId, 'group') : null) ?? await nodeDbId(tab.windowId, 'win');
   if (newPid == null) return;
   await syncWindowPositions(tab.windowId);
@@ -153,6 +158,8 @@ async function chromeReparentTab(tabChromeId) {
 //   5. open nodes no longer present in Chrome: saved ones (and windows holding
 //      anything saved or a textnote) close in place; the rest are deleted with
 //      survivors spliced up to the nearest kept ancestor
+//   6. reconcileTreeToStrip(): tabs whose tree DFS order / group disagrees with the
+//      strip move in the tree (Chrome wins); everything already in order stays put
 // Restored/unknown tabs don't run auto rules (no_rules), as before.
 export function resync() {
   return withFlag('no_rules', resyncNow);
@@ -290,6 +297,141 @@ async function resyncNow() {
   `);
 
   await renumberOrderBy();
+  await reconcileTreeToStrip();
+}
+
+// ── Reload reconciliation (Chrome wins) ──────────────────────────────────────
+// Nobody "wrote last" across a reload, so the strip is taken as truth. Per open window, the
+// longest run of tabs already in strip order (and in their Chrome group) stays put; every
+// other tab moves like a Chrome drag: its children splice into its old slot, and it lands
+// right after its strip predecessor at the shallowest tree level that keeps DFS order,
+// inside its Chrome group's node (else the window). Tabs whose tree window isn't their
+// Chrome window are first pulled into it (adoptStrayTabs). Not a user change: node_touch is
+// dropped around it so updated_at keeps the real last-change time (as BOOT_SNAPSHOT_SQL).
+export async function reconcileTreeToStrip() {
+  const wins = await sqlQuery(`SELECT id, chrome_id FROM node WHERE node_type='win' AND is_open=1 AND chrome_id IS NOT NULL`);
+  await sqlExec(`DROP TRIGGER IF EXISTS node_touch`);
+  try {
+    for (const w of wins) await reconcileWindow(w.id, w.chrome_id);
+  } finally {
+    await sqlExec(NODE_TOUCH_SQL);
+  }
+}
+
+// Longest subsequence of items with strictly increasing key
+function lis(items, key) {
+  const tails = [], prev = [];
+  items.forEach((it, i) => {
+    let lo = 0, hi = tails.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (key(items[tails[m]]) < key(it)) lo = m + 1; else hi = m; }
+    prev[i] = lo ? tails[lo - 1] : -1;
+    tails[lo] = i;
+  });
+  const out = [];
+  for (let i = tails.at(-1) ?? -1; i >= 0; i = prev[i]) out.unshift(items[i]);
+  return out;
+}
+
+// A win node's subtree (not into nested wins) in DFS order; each node gets pre (DFS index),
+// end (one past its subtree) and grp (nearest live group ancestor node)
+async function winTree(winId) {
+  const rows = await sqlQuery(
+    `SELECT id, parent_id, order_by, node_type, chrome_id, is_open FROM node WHERE id IN (${winSubtree(':w')})`,
+    { ':w': winId });
+  const byId = new Map(rows.map(r => [r.id, r])), kids = new Map();
+  for (const r of rows) kids.set(r.parent_id, [...kids.get(r.parent_id) ?? [], r]);
+  for (const k of kids.values()) k.sort((a, b) => a.order_by - b.order_by || a.id - b.id);
+  const pre = [];
+  const walk = (pid, grp) => {
+    for (const n of kids.get(pid) ?? []) {
+      n.pre = pre.length; n.grp = grp; pre.push(n);
+      if (n.node_type !== 'win') walk(n.id, n.node_type === 'group' && n.chrome_id != null ? n : grp);
+      n.end = pre.length;
+    }
+  };
+  walk(winId, null);
+  return { byId, pre };
+}
+
+// Tabs open in this Chrome window whose tree window is another one (open or closed) or
+// none move under this win node, appended; the ordering pass then places them. Their
+// children splice into their old slot first — which also means a stray can't be an
+// ancestor of winId by the time it moves, so the cycle guard can't fire.
+async function adoptStrayTabs(winId, tabChromeIds) {
+  const own = new Set((await sqlQuery(
+    `SELECT chrome_id FROM node WHERE id IN (${winSubtree(':w')}) AND node_type='tab' AND is_open=1`,
+    { ':w': winId })).map(r => r.chrome_id));
+  for (const cid of tabChromeIds.filter(c => !own.has(c))) {
+    const x = (await sqlQuery(`SELECT id, parent_id, order_by FROM node WHERE node_type='tab' AND chrome_id=?`, [cid]))[0];
+    if (!x) continue;
+    await sqlRun(`UPDATE node SET parent_id=:pid, order_by=:ob + (order_by + 1) * 1e-6 WHERE parent_id=:x`,
+      { ':pid': x.parent_id, ':ob': x.order_by, ':x': x.id });
+    await sqlRun(`UPDATE node SET parent_id=?, order_by=1e9 WHERE id=?`, [winId, x.id]);
+    await renumberOrderBy([x.parent_id, winId]);
+  }
+}
+
+// One misplaced tab per pass, re-reading the tree each time: a splice or placement can
+// change which tabs the next pass considers in order.
+async function reconcileWindow(winId, winChromeId) {
+  const tabs = await chrome.tabs.query({ windowId: winChromeId }).catch(() => []);
+  const rank = new Map(tabs.map((t, i) => [t.id, i]));
+  const chromeGroup = new Map(tabs.map(t => [t.id, t.groupId]));
+  await adoptStrayTabs(winId, tabs.map(t => t.id));
+  for (let pass = 0; pass <= tabs.length; pass++) {
+    let { byId, pre } = await winTree(winId);
+    const order = pre.filter(n => n.node_type === 'tab' && n.is_open && rank.has(n.chrome_id));
+    // a Chrome group with no node in this window's tree can't be honoured: expect none
+    const treeGroups = new Set(pre.filter(n => n.node_type === 'group' && n.chrome_id != null).map(n => n.chrome_id));
+    const wantGroup = cid => treeGroups.has(chromeGroup.get(cid)) ? chromeGroup.get(cid) : -1;
+    const fits  = order.filter(n => (n.grp?.chrome_id ?? -1) === wantGroup(n.chrome_id));
+    const keptList = lis(fits, n => rank.get(n.chrome_id));
+    if (keptList.length === order.length) return;
+    const kept = new Set(keptList.map(n => n.id));
+    const x = order.filter(n => !kept.has(n.id))
+      .reduce((a, b) => rank.get(a.chrome_id) < rank.get(b.chrome_id) ? a : b);
+    // every strip predecessor of the first misplaced tab is kept
+    const keptByCid = new Map(keptList.map(n => [n.chrome_id, n.id]));
+    let pId = null;
+    for (let i = rank.get(x.chrome_id) - 1; i >= 0 && pId == null; i--) pId = keptByCid.get(tabs[i].id) ?? null;
+
+    const oldParent = x.parent_id;
+    if (pre[x.pre + 1]?.parent_id === x.id) {
+      // order_by is packed (< 1e6 kids), so the offsets keep them inside x's slot
+      await sqlRun(`UPDATE node SET parent_id=:pid, order_by=:ob + (order_by + 1) * 1e-6 WHERE parent_id=:x`,
+        { ':pid': oldParent, ':ob': x.order_by, ':x': x.id });
+      ({ byId, pre } = await winTree(winId));
+    }
+
+    const g = wantGroup(x.chrome_id);
+    const B = g === -1 ? winId : pre.find(n => n.node_type === 'group' && n.chrome_id === g).id;
+    const p = byId.get(pId);
+    // Slot right after p in DFS, at the shallowest level below `under`; null when p isn't under it
+    const placeAfter = under => {
+      if (!p) return null;
+      const up = [];
+      for (let c = p; c; c = byId.get(c.parent_id)) {
+        up.push(c);
+        if (c.parent_id !== under) continue;
+        // landing after c puts the node past c's whole subtree: only valid if no kept tab follows p there
+        const spot = up.reverse().find(a => !pre.slice(p.pre + 1, a.end).some(n => kept.has(n.id)));
+        return spot ? [spot.parent_id, spot.order_by + 0.5] : [p.id, -0.5];
+      }
+      return null;
+    };
+    const touched = [oldParent];
+    let [parent, ob] = placeAfter(B) ?? [B, -0.5];
+    if (B !== winId && !placeAfter(B)) {
+      // x opens its Chrome group, so the group node itself goes right after p (its other
+      // kept tabs follow x contiguously in the strip, so they stay in order)
+      const [gp, gob] = placeAfter(winId) ?? [winId, -0.5];
+      touched.push(byId.get(B).parent_id, gp);
+      await sqlRun(`UPDATE node SET parent_id=?, order_by=? WHERE id=?`, [gp, gob, B]);
+    }
+    await sqlRun(`UPDATE node SET parent_id=?, order_by=? WHERE id=?`, [parent, ob, x.id]);
+    await renumberOrderBy([...touched, parent]);
+  }
+  console.warn('reconcileWindow: pass limit hit for win', winId);
 }
 
 export async function initialize() {
@@ -317,7 +459,7 @@ let adoptTimer = null;
 export function scheduleAdoption() {
   clearTimeout(adoptTimer);
   adoptTimer = setTimeout(() => withDb(async () => {
-    if (await adoptWindows()) await renumberOrderBy();
+    if (await adoptWindows()) { await renumberOrderBy(); await reconcileTreeToStrip(); }
   }).catch(e => console.error('adoptWindows:', e)), 1500);
 }
 
@@ -767,9 +909,12 @@ export async function upsertTabGroup(group) {
   const existingId = await nodeDbId(group.id, 'group');
   const title = group.title ?? '', color = group.color ?? null, collapsed = group.collapsed ? 1 : 0;
   if (existingId) {
+    // Only a group that changed windows moves; one nested deeper in its own window stays put
+    const sameWin = (await treePlacement(existingId))?.win_chrome_id === group.windowId;
     await sqlRun(
       `UPDATE node SET parent_id=?, title=?, color_active=?, is_collapsed=?, is_open=1 WHERE id=?`,
-      [winNodeId, title, color, collapsed, existingId]
+      [sameWin ? (await sqlQuery(`SELECT parent_id FROM node WHERE id=?`, [existingId]))[0].parent_id : winNodeId,
+       title, color, collapsed, existingId]
     );
   } else {
     await sqlInsert(

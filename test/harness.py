@@ -338,3 +338,133 @@ def renumber(db, parent_ids=None):
     else:
         db.executemany('INSERT OR IGNORE INTO q_ord VALUES (?)', [(p,) for p in parent_ids])
     settle_order(db, None)
+
+
+# ── Port of bg-sync.js reconcileTreeToStrip (keep step for step with the JS) ──
+
+WIN_SUBTREE_SQL = '''
+  WITH RECURSIVE ws(id, node_type) AS (
+    SELECT id, node_type FROM node WHERE parent_id = :w
+    UNION ALL
+    SELECT n.id, n.node_type FROM node n JOIN ws ON n.parent_id = ws.id WHERE ws.node_type != 'win'
+  ) SELECT id FROM ws'''
+
+
+def lis(items, key):
+    """Longest subsequence of items with strictly increasing key."""
+    tails, prev = [], []
+    for i, it in enumerate(items):
+        lo, hi = 0, len(tails)
+        while lo < hi:
+            m = (lo + hi) // 2
+            if key(items[tails[m]]) < key(it): lo = m + 1
+            else: hi = m
+        prev.append(tails[lo - 1] if lo else -1)
+        if lo == len(tails): tails.append(i)
+        else: tails[lo] = i
+    out, i = [], (tails[-1] if tails else -1)
+    while i >= 0:
+        out.insert(0, items[i]); i = prev[i]
+    return out
+
+
+def win_tree(db, win_id):
+    """Port of winTree: (by_id, pre); nodes are dicts with pre, end, grp."""
+    rs = [dict(r) for r in db.execute(
+        f'SELECT id, parent_id, order_by, node_type, chrome_id, is_open FROM node WHERE id IN ({WIN_SUBTREE_SQL})',
+        {'w': win_id})]
+    by_id, kids = {r['id']: r for r in rs}, {}
+    for r in rs:
+        kids.setdefault(r['parent_id'], []).append(r)
+    for k in kids.values():
+        k.sort(key=lambda n: (n['order_by'], n['id']))
+    pre = []
+
+    def walk(pid, grp):
+        for n in kids.get(pid, []):
+            n['pre'], n['grp'] = len(pre), grp
+            pre.append(n)
+            if n['node_type'] != 'win':
+                walk(n['id'], n if n['node_type'] == 'group' and n['chrome_id'] is not None else grp)
+            n['end'] = len(pre)
+    walk(win_id, None)
+    return by_id, pre
+
+
+def adopt_stray_tabs(db, win_id, tab_cids):
+    own = {r[0] for r in db.execute(
+        f"SELECT chrome_id FROM node WHERE id IN ({WIN_SUBTREE_SQL}) AND node_type='tab' AND is_open=1", {'w': win_id})}
+    for cid in [c for c in tab_cids if c not in own]:
+        x = db.execute("SELECT id, parent_id, order_by FROM node WHERE node_type='tab' AND chrome_id=?", (cid,)).fetchone()
+        if not x:
+            continue
+        db.execute('UPDATE node SET parent_id=:pid, order_by=:ob + (order_by + 1) * 1e-6 WHERE parent_id=:x',
+                   {'pid': x['parent_id'], 'ob': x['order_by'], 'x': x['id']})
+        db.execute('UPDATE node SET parent_id=?, order_by=1e9 WHERE id=?', (win_id, x['id']))
+        renumber(db, [x['parent_id'], win_id])
+
+
+def reconcile_window(db, win_id, tabs):
+    """tabs: the window's strip as [(tab chrome id, groupId)] (-1 = ungrouped). True when settled."""
+    rank = {cid: i for i, (cid, _) in enumerate(tabs)}
+    chrome_group = dict(tabs)
+    adopt_stray_tabs(db, win_id, [c for c, _ in tabs])
+    for _ in range(len(tabs) + 1):
+        by_id, pre = win_tree(db, win_id)
+        order = [n for n in pre if n['node_type'] == 'tab' and n['is_open'] and n['chrome_id'] in rank]
+        tree_groups = {n['chrome_id'] for n in pre if n['node_type'] == 'group' and n['chrome_id'] is not None}
+        want_group = lambda cid: chrome_group[cid] if chrome_group[cid] in tree_groups else -1
+        fits = [n for n in order if (n['grp']['chrome_id'] if n['grp'] else -1) == want_group(n['chrome_id'])]
+        kept_list = lis(fits, lambda n: rank[n['chrome_id']])
+        if len(kept_list) == len(order):
+            return True
+        kept = {n['id'] for n in kept_list}
+        x = min((n for n in order if n['id'] not in kept), key=lambda n: rank[n['chrome_id']])
+        kept_by_cid = {n['chrome_id']: n['id'] for n in kept_list}
+        p_id = None
+        for i in range(rank[x['chrome_id']] - 1, -1, -1):
+            if tabs[i][0] in kept_by_cid:
+                p_id = kept_by_cid[tabs[i][0]]; break
+
+        old_parent = x['parent_id']
+        if x['pre'] + 1 < len(pre) and pre[x['pre'] + 1]['parent_id'] == x['id']:
+            db.execute('UPDATE node SET parent_id=:pid, order_by=:ob + (order_by + 1) * 1e-6 WHERE parent_id=:x',
+                       {'pid': old_parent, 'ob': x['order_by'], 'x': x['id']})
+            by_id, pre = win_tree(db, win_id)
+
+        g = want_group(x['chrome_id'])
+        B = win_id if g == -1 else next(n for n in pre if n['node_type'] == 'group' and n['chrome_id'] == g)['id']
+        p = by_id.get(p_id)
+
+        def place_after(under):
+            if not p:
+                return None
+            up, c = [], p
+            while c:
+                up.append(c)
+                if c['parent_id'] == under:
+                    spot = next((a for a in reversed(up)
+                                 if not any(n['id'] in kept for n in pre[p['pre'] + 1:a['end']])), None)
+                    return (spot['parent_id'], spot['order_by'] + 0.5) if spot else (p['id'], -0.5)
+                c = by_id.get(c['parent_id'])
+            return None
+
+        touched = [old_parent]
+        parent, ob = place_after(B) or (B, -0.5)
+        if B != win_id and not place_after(B):
+            gp, gob = place_after(win_id) or (win_id, -0.5)
+            touched += [by_id[B]['parent_id'], gp]
+            db.execute('UPDATE node SET parent_id=?, order_by=? WHERE id=?', (gp, gob, B))
+        db.execute('UPDATE node SET parent_id=?, order_by=? WHERE id=?', (parent, ob, x['id']))
+        renumber(db, touched + [parent])
+    return False
+
+
+def reconcile_tree_to_strip(db, strips):
+    """strips: {win chrome id: [(tab chrome id, groupId)]} — what chrome.tabs.query returns per window."""
+    wins = db.execute("SELECT id, chrome_id FROM node WHERE node_type='win' AND is_open=1 AND chrome_id IS NOT NULL").fetchall()
+    db.execute('DROP TRIGGER IF EXISTS node_touch')
+    try:
+        return all([reconcile_window(db, w['id'], strips.get(w['chrome_id'], [])) for w in wins])
+    finally:
+        db.executescript(SQL['NODE_TOUCH_SQL'])

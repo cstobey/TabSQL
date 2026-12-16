@@ -30,6 +30,7 @@ The JS glue around those constants is ported, a few lines each — keep these in
 | `run_handler` | `withDb` (BEGIN → fn → settle → drain dirty → COMMIT; re-raises fn's error after COMMIT) |
 | `renumber` | `renumberOrderBy` |
 | `splice_out_doomed` | `spliceOutDoomed` |
+| `reconcile_tree_to_strip`, `reconcile_window`, `adopt_stray_tabs`, `win_tree`, `lis` | `reconcileTreeToStrip` and helpers in `bg-sync.js` (Chrome strip passed in as `{win chrome id: [(tab id, groupId)]}`) |
 
 Chrome is `FakeChrome`: settle's side effects land in `closed_tabs`, `closed_wins`,
 `ungrouped`, `badge_calls`, `rule_runs` (the default rules hook just records ids; pass

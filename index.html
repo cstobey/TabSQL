@@ -46,7 +46,7 @@
 
   #main      { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
   #tree-area { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden; }
-  #tree      { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 4px 0; min-height: 0; }
+  #tree      { position: relative; flex: 1; overflow-y: auto; overflow-x: hidden; padding: 4px 0; min-height: 0; }
   /* lets the last row scroll up to the top of the panel */
   #tree::after { content: ''; display: block; height: calc(100% - var(--row-h)); }
   #status  { font-size: 11px; color: var(--muted); padding: 3px 8px; background: var(--surface);
@@ -122,6 +122,9 @@
   /* Drag & drop */
   .node.dragging  { opacity: .35; }
   .node.drag-over { outline: 1px solid var(--accent); background: rgba(38,139,210,.15); }
+  .drop-line { position: absolute; right: 4px; height: 2px; background: var(--accent);
+               pointer-events: none; z-index: 2; }
+  .drop-line.hidden { display: none; }
 
   /* Context menu */
   #ctx { position: fixed; background: var(--surface); border: 1px solid var(--border);
@@ -157,6 +160,12 @@
   #tag-picker { position: fixed; z-index: 1000; background: var(--surface); border: 1px solid var(--border);
                 border-radius: 6px; box-shadow: 0 4px 16px rgba(0,0,0,.5); min-width: 200px; padding: 6px; }
   #tag-picker.hidden { display: none; }
+  #win-dialog { position: fixed; inset: 0; z-index: 1100; background: rgba(0,0,0,.45);
+                display: flex; align-items: center; justify-content: center; }
+  #win-dialog.hidden { display: none; }
+  .win-dialog-box { background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+                    box-shadow: 0 4px 16px rgba(0,0,0,.5); padding: 12px; max-width: 280px; font-size: 12px; }
+  .win-dialog-btns { display: flex; gap: 6px; justify-content: flex-end; margin-top: 10px; }
   .tag-picker-hdr { font-size: 11px; color: var(--accent); font-weight: 600; padding: 2px 4px 6px; }
   .tag-picker-list { display: flex; flex-direction: column; gap: 2px; max-height: 200px; overflow-y: auto; }
   .tag-pick-row { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border-radius: 3px; cursor: pointer; }
@@ -427,6 +436,16 @@
   <div id="tag-picker-win-auto" class="tag-win-auto hidden">
     <input type="checkbox" id="tag-picker-auto-cb">
     <label for="tag-picker-auto-cb">Auto-tag new tabs in this window</label>
+  </div>
+</div>
+
+<div id="win-dialog" class="hidden">
+  <div class="win-dialog-box" role="dialog" aria-modal="true" aria-labelledby="win-dialog-msg">
+    <div id="win-dialog-msg">Tabs must be inside a window.</div>
+    <div class="win-dialog-btns">
+      <button class="btn" id="win-dialog-new">New window here</button>
+      <button class="btn" id="win-dialog-cancel">Cancel</button>
+    </div>
   </div>
 </div>
 

@@ -203,6 +203,22 @@ export const BOOT_SNAPSHOT_SQL = `
     AND (node_type='tab' OR (node_type='win' AND COALESCE(title, '') != ''));
   ${NODE_TOUCH_SQL}`;
 
+// Tabs must live inside a window: strand = 1 when moving :id under :pid (NULL = root level)
+// would leave a tab — the node or a descendant not inside a nested win — with no win
+// ancestor. move_node refuses such moves; the sidebar offers a new window instead.
+export const STRANDS_TABS_SQL = `
+  WITH RECURSIVE anc(id, node_type, parent_id) AS (
+    SELECT id, node_type, parent_id FROM node WHERE id = :pid
+    UNION ALL
+    SELECT n.id, n.node_type, n.parent_id FROM node n JOIN anc a ON n.id = a.parent_id
+  ), sub(id, node_type) AS (
+    SELECT id, node_type FROM node WHERE id = :id
+    UNION ALL
+    SELECT n.id, n.node_type FROM node n JOIN sub s ON n.parent_id = s.id WHERE s.node_type != 'win'
+  )
+  SELECT NOT EXISTS (SELECT 1 FROM anc WHERE node_type='win')
+     AND EXISTS (SELECT 1 FROM sub WHERE node_type='tab') AS strand`;
+
 // ── Change feed for the sidebar (TEMP) ───────────────────────────────────────
 // Records which node rows the sidebar must re-read: rows whose rendered columns
 // changed, parents whose child_count changed, and rows whose is_dup flipped (a url's

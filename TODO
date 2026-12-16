@@ -87,6 +87,12 @@ Implementation options:
   Recommendation: do A first; move to B only if raw-SQL UPDATEs of parent_id/order_by should move live tabs
   (currently a documented limit).
 
+User decision: Do A, and also make sure that moving a row to the left dedents it (which makes its parent's parent its new parent) and moving it to the right indents it (making the above sibling its parent if any). Both operations need a minimum distance traveled that should be equal the the indentation width, thus dedenting 2 indent widths will move it up 2 levels. This is only while the node is being held at one position in the tree, so moving the node vertically around the tree puts it roughly in the right place and then moving it horizontally alters its parent. moves vertically reset the horizontal calculation.
+
+Status: A implemented 2026-12-14 (unverified in Chrome - see item 4). Root cause of "not working" still
+unconfirmed; the old drop only ever appended as last child, which made reorders look like no-ops.
+B (raw-SQL parent_id/order_by moving live tabs) remains open.
+
 
 3. Move focus state into the database; sidebar stops listening to Chrome                    [M]
 ------------------------------------------------------------------------
@@ -118,7 +124,6 @@ push) - make sure it does not run an IndexedDB commit for nothing.
 4. Verify in Chrome (implemented this session, never run)
 ------------------------------------------------------------------------
 No JS runtime was available, so only the Python SQL tests (106) ran. Check by hand:
-  - `win:"My Window"` search, `title:"a b"` quoted values; unclosed quote falls back to a bare term.
   - save_close rule: closes the tab, row stays saved + closed, onTabRemoved does nothing; delay gate applies.
   - Delay timers: setTimeout path (< 30s), alarm path (>= 30s), re-arming after a service-worker restart,
     after rule save/delete, and after raw SQL. Confirm chrome.alarms really clamps to 30s here.
@@ -126,5 +131,20 @@ No JS runtime was available, so only the Python SQL tests (106) ran. Check by ha
   - Browserrestart: runtime.onStartup sets bgState.browserStarted before initialize() reads it (assumed
     from event ordering, not verified). A real restart should create a boot row, mark open tabs and open named
     windows saved (updated_at unchanged), and tint the date gutter green; an extension reload should do none of that.
-  - Settings panel: section order/collapse state, session picker counts refresh on reload/reconnect/panel
-    open/change pushes, "Reset defaults" resets colors and date format, `boot:` searches.
+  - Tree drag (item 2): drop line position/depth; top/bottom half of a row; note rows; empty space below the
+    last row; holding still and moving right/left one indent per level, reset after a vertical gap change;
+    indent into a collapsed sibling appends; dropping in place is a no-op. Chrome side: strip follows DFS order
+    with open descendants, no stray reparent from echoes (treeAgrees), drag into/out of a live group
+    groups/ungroups, dragging a live group to another window recreates it there, drag into a closed saved
+    window reopens it around the open tabs only (saved tabs stay closed), dragging a closed/saved node there
+    leaves it closed, dedent refused unless at the end of the parent's children, pinned-tab clamping.
+  - Reload reconciliation (Chrome wins): scramble the strip, then ↺ / extension reload / browser restart -> tree
+    DFS order and group membership match the strip; tabs already in order keep their nesting; moved tabs'
+    children splice into their old slot; tabs placed under another/closed window or at root level move into
+    their Chrome window's node; updated_at unchanged throughout.
+  - Dropping a tab (or anything holding one) outside every window shows the dialog: New window here puts a
+    new window node at the drop spot (opened in Chrome only if it holds open tabs); Cancel / Esc / backdrop
+    leaves it in place.
+
+5. Additional things:
+looks like when I right click -> open in new window, the tree is putting the new tab under the referer instead of the new window.

@@ -452,6 +452,38 @@ export const winSubtree = idExpr => `
     SELECT n.id, n.node_type FROM node n JOIN ws ON n.parent_id = ws.id WHERE ws.node_type != 'win'
   ) SELECT id FROM ws`;
 
+// Open tab chrome ids under a win node in DFS tree order, not descending into nested wins.
+// The invariant TabSQL-side moves maintain: this equals the window's strip order.
+export async function treeTabOrder(winId) {
+  return (await sqlQuery(`
+    WITH RECURSIVE d(id, node_type, is_open, chrome_id, path) AS (
+      SELECT id, node_type, is_open, chrome_id, ${seg('order_by')} FROM node WHERE parent_id=?
+      UNION ALL
+      SELECT n.id, n.node_type, n.is_open, n.chrome_id, d.path || '/' || ${seg('n.order_by')}
+      FROM node n JOIN d ON n.parent_id = d.id WHERE d.node_type != 'win'
+    ) SELECT chrome_id FROM d WHERE node_type='tab' AND is_open=1 AND chrome_id IS NOT NULL ORDER BY path`,
+    [winId])).map(r => r.chrome_id);
+}
+
+// Where the tree puts a node in Chrome: its nearest win ancestor (id, chrome_id) and nearest
+// live group ancestor below that win (chrome_id, -1 = none, as tabs.Tab.groupId).
+export async function treePlacement(nodeId) {
+  return (await sqlQuery(`
+    WITH RECURSIVE anc(id, node_type, chrome_id, parent_id, d) AS (
+      SELECT id, node_type, chrome_id, parent_id, 0 FROM node WHERE id=:id
+      UNION ALL
+      SELECT n.id, n.node_type, n.chrome_id, n.parent_id, a.d + 1 FROM node n JOIN anc a ON n.id = a.parent_id
+      WHERE a.node_type != 'win' OR a.d = 0
+    )
+    SELECT (SELECT id FROM anc WHERE node_type='win' AND d > 0) AS win_id,
+           (SELECT chrome_id FROM anc WHERE node_type='win' AND d > 0) AS win_chrome_id,
+           COALESCE((SELECT chrome_id FROM anc WHERE node_type='group' AND chrome_id IS NOT NULL AND d > 0
+                     ORDER BY d LIMIT 1), -1) AS group_chrome_id,
+           (SELECT id FROM anc WHERE node_type='group' AND chrome_id IS NOT NULL AND d > 0
+                     ORDER BY d LIMIT 1) AS group_id`,
+    { ':id': nodeId }))[0];
+}
+
 // Returns [{id, chrome_id}] for all open, chrome-tracked descendants in DFS tree order
 export async function getRecursiveOpenChildren(nodeId) {
   return await sqlQuery(`

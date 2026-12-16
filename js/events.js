@@ -209,7 +209,130 @@ ctx.addEventListener('click', async e => {
 
 // ── Drag & drop ───────────────────────────────────────────────────────────────
 
-let dropState = null;
+// A drop lands in a gap between visible rows; the pointer's vertical half of a row picks the
+// gap. Horizontal travel while held in one gap re-parents, one level per indent width: right
+// nests under the sibling above (appending), left moves out to just after the parent (only
+// from the end of the parent's children).
+// Entering a different gap resets the horizontal anchor.
+// drag: { srcId, sub (dragged subtree ids), gapKey, anchorX, place: { parentId, afterId } }
+// afterId: sibling to land after; null = first child; 'end' = append to a collapsed parent.
+const INDENT = 16;
+let drag = null;
+
+const dropLine = document.createElement('div');
+dropLine.className = 'drop-line hidden';
+treeEl.appendChild(dropLine);
+
+const rowEl = id => treeEl.querySelector(`.node[data-id="${id}"]`);
+const depthOf = el => +el.dataset.depth || 0;
+
+function stepRow(el, dir) {
+  do el = el[dir]; while (el && !el.classList.contains('node'));
+  return el;
+}
+// Neighbouring rows, skipping the dragged subtree (its rows are contiguous)
+function nextRow(el) {
+  do el = stepRow(el, 'nextElementSibling'); while (el && drag.sub.has(+el.dataset.id));
+  return el;
+}
+function prevRow(el) {
+  do el = stepRow(el, 'previousElementSibling'); while (el && drag.sub.has(+el.dataset.id));
+  return el;
+}
+
+const visibleKids = id => childrenOf(id).filter(k => k.id !== drag.srcId && (!state.searchVisible || state.searchVisible.has(k.id)));
+
+function originPlace() {
+  const src = state.nodeMap[drag.srcId];
+  const pid = src?.parent_id ?? null;
+  const prev = childrenOf(pid).filter(k => k.id !== drag.srcId && k.order_by < src.order_by).at(-1);
+  return { parentId: pid, afterId: prev?.id ?? null };
+}
+
+function rowsAround(e) {
+  const t = e.target.closest?.('.node, .note-row');
+  if (!t) {
+    const first = treeEl.querySelector('.node');
+    if (first && e.clientY < first.getBoundingClientRect().top)
+      return [null, drag.sub.has(+first.dataset.id) ? nextRow(first) : first];
+    // empty space below the last row
+    let last = treeEl.lastElementChild;
+    if (last && !last.classList.contains('node')) last = stepRow(last, 'previousElementSibling');
+    if (last && drag.sub.has(+last.dataset.id)) last = prevRow(last);
+    return [last, null];
+  }
+  const row = t.classList.contains('node') ? t : rowEl(t.dataset.noteFor);
+  if (!row) return null;
+  if (drag.sub.has(+row.dataset.id)) return [prevRow(row), nextRow(row)];
+  const r = row.getBoundingClientRect();
+  return t === row && e.clientY < r.top + r.height / 2 ? [prevRow(row), row] : [row, nextRow(row)];
+}
+
+// [A, B, isOrigin]: rows above/below the gap under the pointer; isOrigin = the dragged
+// node's own slot, which keeps its current placement until moved horizontally
+function gapAt(e) {
+  const ab = rowsAround(e);
+  if (!ab) return null;
+  const src = rowEl(drag.srcId);
+  return [...ab, !!src && prevRow(src) === ab[0] && nextRow(src) === ab[1]];
+}
+
+function basePlace(A, B, isOrigin) {
+  if (isOrigin) return originPlace();
+  if (!A) return { parentId: B ? state.nodeMap[+B.dataset.id]?.parent_id ?? null : null, afterId: null };
+  const aId = +A.dataset.id;
+  if (B && depthOf(B) > depthOf(A)) return { parentId: aId, afterId: null };
+  return { parentId: state.nodeMap[aId]?.parent_id ?? null, afterId: aId };
+}
+
+function shiftPlace(p, levels) {
+  for (; levels > 0 && p.afterId != null && p.afterId !== 'end'; levels--) {
+    const host = state.nodeMap[p.afterId];
+    if (!host) break;
+    p = host.child_count && host.is_collapsed && !state.searchVisible
+      ? { parentId: host.id, afterId: 'end' }
+      : { parentId: host.id, afterId: visibleKids(host.id).at(-1)?.id ?? null };
+  }
+  // Dedent only from the end of the parent's children, so the node never jumps below siblings
+  const atEnd = q => q.afterId === 'end' || (visibleKids(q.parentId).at(-1)?.id ?? null) === q.afterId;
+  for (; levels < 0 && p.parentId != null && atEnd(p); levels++) {
+    p = { parentId: state.nodeMap[p.parentId]?.parent_id ?? null, afterId: p.parentId };
+  }
+  return p;
+}
+
+// Line sits at the top of the first row that would follow the dropped node
+function showDropLine(p) {
+  if (!dropLine.isConnected) treeEl.appendChild(dropLine);  // render() replaces innerHTML
+  const parentEl = p.parentId == null ? null : rowEl(p.parentId);
+  let next;
+  if (p.afterId != null) {
+    const anchor = rowEl(p.afterId === 'end' ? p.parentId : p.afterId);
+    if (!anchor) { dropLine.classList.add('hidden'); return; }
+    next = nextRow(anchor);
+    while (next && depthOf(next) > depthOf(anchor)) next = nextRow(next);
+  } else {
+    next = parentEl ? nextRow(parentEl) : treeEl.querySelector('.node');
+    if (next && drag.sub.has(+next.dataset.id)) next = nextRow(next);
+  }
+  let top;
+  if (next) top = next.offsetTop;
+  else {
+    const last = [...treeEl.children].filter(el => el !== dropLine && !el.classList.contains('hidden')).at(-1);
+    top = last ? last.offsetTop + last.offsetHeight : 0;
+  }
+  const depth = parentEl ? depthOf(parentEl) + 1 : 0;
+  dropLine.style.top  = `${top - 1}px`;
+  dropLine.style.left = `calc(var(--date-w) + ${depth * INDENT}px)`;
+  dropLine.classList.remove('hidden');
+  treeEl.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
+  parentEl?.classList.add('drag-over');
+}
+
+function clearDropUi() {
+  dropLine.classList.add('hidden');
+  treeEl.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
+}
 
 // dragstart must set its data synchronously, but a collapsed node's subtree isn't
 // loaded — fetch it on mousedown, which precedes dragstart by at least a mouse move.
@@ -232,71 +355,79 @@ treeEl.addEventListener('dragstart', e => {
   e.dataTransfer.effectAllowed = 'copyMove';
   e.dataTransfer.setData('text/plain', subtreeMarkdown(state.dragSrcId, extra));
   setTimeout(() => node.classList.add('dragging'), 0);
+  drag = { srcId: state.dragSrcId, sub: allDescendantIds(state.dragSrcId), gapKey: null, anchorX: 0, place: null };
 });
 
 treeEl.addEventListener('dragend', () => {
-  treeEl.querySelectorAll('.dragging, .drag-over').forEach(el => {
-    el.classList.remove('dragging', 'drag-over');
-  });
+  clearDropUi();
+  treeEl.querySelectorAll('.dragging').forEach(el => el.classList.remove('dragging'));
   state.dragSrcId = null;
-  dropState = null;
+  drag = null;
 });
 
 treeEl.addEventListener('dragover', e => {
-  if (!state.dragSrcId) return;
-  const node = e.target.closest('.node');
-  if (!node) return;
-  const targetId = +node.dataset.id;
-  if (targetId === state.dragSrcId) return;
-
-  const nodeLevel  = +node.dataset.depth || 0;
-  const indentLeft = node.querySelector('.indent').getBoundingClientRect().left;
-  const hoverLevel = Math.max(0, Math.floor((e.clientX - indentLeft) / 16));
-
-  let parentId;
-  if (hoverLevel >= nodeLevel) {
-    parentId = targetId;
-  } else {
-    const stepsUp = nodeLevel - hoverLevel;
-    let cur = state.nodeMap[targetId];
-    for (let i = 0; i < stepsUp; i++) {
-      cur = cur?.parent_id != null ? state.nodeMap[cur.parent_id] : null;
-    }
-    parentId = cur?.id ?? null;
-  }
-
-  if (parentId != null && allDescendantIds(state.dragSrcId).has(parentId)) return;
-
+  if (!drag) return;
   e.preventDefault();
   e.dataTransfer.dropEffect = 'move';
-  dropState = { parentId };
-
-  treeEl.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
-  if (parentId != null) {
-    treeEl.querySelector(`[data-id="${parentId}"]`)?.classList.add('drag-over');
-  }
+  const gap = gapAt(e);
+  if (!gap) return;
+  const [A, B, isOrigin] = gap;
+  const key = `${A?.dataset.id}|${B?.dataset.id}`;
+  if (key !== drag.gapKey) { drag.gapKey = key; drag.anchorX = e.clientX; }
+  const levels = Math.trunc((e.clientX - drag.anchorX) / INDENT);
+  drag.place = shiftPlace(basePlace(A, B, isOrigin), levels);
+  showDropLine(drag.place);
 });
 
 treeEl.addEventListener('dragleave', e => {
-  if (!treeEl.contains(e.relatedTarget)) {
-    treeEl.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
-    dropState = null;
+  if (drag && !treeEl.contains(e.relatedTarget)) {
+    clearDropUi();
+    drag.place = null;
+    drag.gapKey = null;
   }
 });
 
+const samePlace = (a, b) => a.parentId === b.parentId && a.afterId === b.afterId;
+
+// Resolves true for "New window here", false for Cancel / Esc / backdrop click
+const winDialog = document.getElementById('win-dialog');
+function askNewWindow() {
+  return new Promise(resolve => {
+    const done = ok => {
+      winDialog.classList.add('hidden');
+      winDialog.removeEventListener('click', onClick);
+      document.removeEventListener('keydown', onKey, true);
+      resolve(ok);
+    };
+    const onClick = e => {
+      if (e.target.id === 'win-dialog-new') done(true);
+      else if (e.target.id === 'win-dialog-cancel' || e.target === winDialog) done(false);
+    };
+    const onKey = e => {
+      if (e.key === 'Escape') { e.stopPropagation(); done(false); }
+    };
+    winDialog.addEventListener('click', onClick);
+    document.addEventListener('keydown', onKey, true);
+    winDialog.classList.remove('hidden');
+    document.getElementById('win-dialog-new').focus();  // Enter = new window
+  });
+}
+
 treeEl.addEventListener('drop', async e => {
   e.preventDefault();
-  if (!state.dragSrcId || !dropState) return;
-  treeEl.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
-  const { parentId } = dropState;
-  dropState = null;
-  // Append. A collapsed parent's children aren't loaded; child_count is past its last packed order_by.
-  const parent   = parentId == null ? null : state.nodeMap[parentId];
-  const siblings = childrenOf(parentId).filter(n => n.id !== state.dragSrcId);
-  const orderBy  = parent?.is_collapsed ? parent.child_count
-                 : siblings.length > 0 ? siblings[siblings.length - 1].order_by + 1 : 0;
-  await db.moveNode(state.dragSrcId, parentId, orderBy);
-  state.dragSrcId = null;
+  const d = drag;
+  clearDropUi();
+  if (!d?.place || samePlace(d.place, originPlace())) return;
+  const { parentId, afterId } = d.place;
+  // move_node lands at order_by - 0.5. Collapsed parents' kids aren't loaded: child_count is
+  // past the last packed order_by.
+  const orderBy = afterId === 'end' ? state.nodeMap[parentId]?.child_count ?? 0
+                : afterId == null ? 0
+                : state.nodeMap[afterId].order_by + 1;
+  const r = await db.moveNode(d.srcId, parentId, orderBy);
+  // Tabs must stay inside a window: the background refused a drop outside one
+  if (r?.needsWindow && await askNewWindow())
+    await db.send('move_to_new_window', { id: d.srcId, parent_id: parentId, order_by: orderBy });
 });
 
 // ── Search ────────────────────────────────────────────────────────────────────
