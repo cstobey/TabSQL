@@ -369,9 +369,9 @@ def lis(items, key):
 
 
 def win_tree(db, win_id):
-    """Port of winTree: (by_id, pre); nodes are dicts with pre, end, grp."""
+    """Port of winTree: (by_id, pre); nodes are dicts with pre, end, grp, pin."""
     rs = [dict(r) for r in db.execute(
-        f'SELECT id, parent_id, order_by, node_type, chrome_id, is_open FROM node WHERE id IN ({WIN_SUBTREE_SQL})',
+        f'SELECT id, parent_id, order_by, node_type, chrome_id, is_open, is_pinned FROM node WHERE id IN ({WIN_SUBTREE_SQL})',
         {'w': win_id})]
     by_id, kids = {r['id']: r for r in rs}, {}
     for r in rs:
@@ -380,14 +380,15 @@ def win_tree(db, win_id):
         k.sort(key=lambda n: (n['order_by'], n['id']))
     pre = []
 
-    def walk(pid, grp):
+    def walk(pid, grp, pin):
         for n in kids.get(pid, []):
-            n['pre'], n['grp'] = len(pre), grp
+            n['pre'], n['grp'], n['pin'] = len(pre), grp, pin
             pre.append(n)
             if n['node_type'] != 'win':
-                walk(n['id'], n if n['node_type'] == 'group' and n['chrome_id'] is not None else grp)
+                walk(n['id'], n if n['node_type'] == 'group' and n['chrome_id'] is not None else grp,
+                     pin or (n['node_type'] == 'tab' and bool(n['is_pinned'])))
             n['end'] = len(pre)
-    walk(win_id, None)
+    walk(win_id, None, False)
     return by_id, pre
 
 
@@ -404,8 +405,9 @@ def adopt_stray_tabs(db, win_id, tab_cids):
         renumber(db, [x['parent_id'], win_id])
 
 
-def reconcile_window(db, win_id, tabs):
-    """tabs: the window's strip as [(tab chrome id, groupId)] (-1 = ungrouped). True when settled."""
+def reconcile_window(db, win_id, tabs, mover=None):
+    """tabs: the window's strip as [(tab chrome id, groupId)] (-1 = ungrouped). True when settled.
+    mover: chrome id of the tab an event just relocated (treated as misplaced until placed)."""
     rank = {cid: i for i, (cid, _) in enumerate(tabs)}
     chrome_group = dict(tabs)
     adopt_stray_tabs(db, win_id, [c for c, _ in tabs])
@@ -414,12 +416,14 @@ def reconcile_window(db, win_id, tabs):
         order = [n for n in pre if n['node_type'] == 'tab' and n['is_open'] and n['chrome_id'] in rank]
         tree_groups = {n['chrome_id'] for n in pre if n['node_type'] == 'group' and n['chrome_id'] is not None}
         want_group = lambda cid: chrome_group[cid] if chrome_group[cid] in tree_groups else -1
-        fits = [n for n in order if (n['grp']['chrome_id'] if n['grp'] else -1) == want_group(n['chrome_id'])]
+        fits = [n for n in order if not n['pin'] and n['chrome_id'] != mover and (n['grp']['chrome_id'] if n['grp'] else -1) == want_group(n['chrome_id'])]
         kept_list = lis(fits, lambda n: rank[n['chrome_id']])
         if len(kept_list) == len(order):
             return True
         kept = {n['id'] for n in kept_list}
         x = min((n for n in order if n['id'] not in kept), key=lambda n: rank[n['chrome_id']])
+        if x['chrome_id'] == mover:
+            mover = None
         kept_by_cid = {n['chrome_id']: n['id'] for n in kept_list}
         p_id = None
         for i in range(rank[x['chrome_id']] - 1, -1, -1):
@@ -460,11 +464,11 @@ def reconcile_window(db, win_id, tabs):
     return False
 
 
-def reconcile_tree_to_strip(db, strips):
+def reconcile_tree_to_strip(db, strips, mover=None):
     """strips: {win chrome id: [(tab chrome id, groupId)]} — what chrome.tabs.query returns per window."""
     wins = db.execute("SELECT id, chrome_id FROM node WHERE node_type='win' AND is_open=1 AND chrome_id IS NOT NULL").fetchall()
     db.execute('DROP TRIGGER IF EXISTS node_touch')
     try:
-        return all([reconcile_window(db, w['id'], strips.get(w['chrome_id'], [])) for w in wins])
+        return all([reconcile_window(db, w['id'], strips.get(w['chrome_id'], []), mover) for w in wins])
     finally:
         db.executescript(SQL['NODE_TOUCH_SQL'])

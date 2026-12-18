@@ -466,13 +466,14 @@ export async function treeTabOrder(winId) {
 }
 
 // Where the tree puts a node in Chrome: its nearest win ancestor (id, chrome_id) and nearest
-// live group ancestor below that win (chrome_id, -1 = none, as tabs.Tab.groupId).
+// live group ancestor below that win (chrome_id, -1 = none, as tabs.Tab.groupId), and whether
+// a pinned tab sits between it and the win (pin_anc: pinned tabs never parent tabs).
 export async function treePlacement(nodeId) {
   return (await sqlQuery(`
-    WITH RECURSIVE anc(id, node_type, chrome_id, parent_id, d) AS (
-      SELECT id, node_type, chrome_id, parent_id, 0 FROM node WHERE id=:id
+    WITH RECURSIVE anc(id, node_type, chrome_id, parent_id, d, is_pinned) AS (
+      SELECT id, node_type, chrome_id, parent_id, 0, is_pinned FROM node WHERE id=:id
       UNION ALL
-      SELECT n.id, n.node_type, n.chrome_id, n.parent_id, a.d + 1 FROM node n JOIN anc a ON n.id = a.parent_id
+      SELECT n.id, n.node_type, n.chrome_id, n.parent_id, a.d + 1, n.is_pinned FROM node n JOIN anc a ON n.id = a.parent_id
       WHERE a.node_type != 'win' OR a.d = 0
     )
     SELECT (SELECT id FROM anc WHERE node_type='win' AND d > 0) AS win_id,
@@ -480,7 +481,8 @@ export async function treePlacement(nodeId) {
            COALESCE((SELECT chrome_id FROM anc WHERE node_type='group' AND chrome_id IS NOT NULL AND d > 0
                      ORDER BY d LIMIT 1), -1) AS group_chrome_id,
            (SELECT id FROM anc WHERE node_type='group' AND chrome_id IS NOT NULL AND d > 0
-                     ORDER BY d LIMIT 1) AS group_id`,
+                     ORDER BY d LIMIT 1) AS group_id,
+           EXISTS (SELECT 1 FROM anc WHERE node_type='tab' AND is_pinned=1 AND d > 0) AS pin_anc`,
     { ':id': nodeId }))[0];
 }
 

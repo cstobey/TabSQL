@@ -3,6 +3,7 @@ import {
   buildSearchWhere, renumberOrderBy, bgState, NEXT_ROOT_ORDER, winSubtree, winRect, winBounds,
   treeTabOrder, treePlacement,
 } from './bg-db.js';
+import { reconcileTabWindows } from './bg-sync.js';
 
 // Fills TEMP TABLE tmp_rule_match(id) with node ids matching the rule condition.
 // SQL conditions must yield an `id` column; a failing condition matches nothing.
@@ -66,7 +67,8 @@ export async function chromeMoveIntoWin(winId, tabChromeIds) {
     const [first, ...others] = ids;
     rest = others;
     bgState.movingTabIds.set(first, Date.now());
-    const win = await chrome.windows.create({ tabId: first, ...await winBounds(winId) });
+    const win = await chrome.windows.create({ tabId: first, ...await winBounds(winId) })
+      .catch(e => { bgState.movingTabIds.delete(first); throw e; });
     winChromeId = win.id;
     await sqlRun(
       `UPDATE node SET is_open=1, chrome_id=?, relicons=?, win_rect=COALESCE(?, win_rect) WHERE id=?`,
@@ -91,12 +93,18 @@ export async function chromeMoveIntoWin(winId, tabChromeIds) {
     try {
       const t = await chrome.tabs.move(cid, { windowId: winChromeId, index });
       cur.splice(t.index ?? index, 0, cid);
+      // clamped back to where it was: no event will come to consume the sentinel, and a
+      // stale one would swallow the user's next real drag of this tab
+      if (at >= 0 && t.index === at) bgState.movingTabIds.delete(cid);
     } catch {
       bgState.movingTabIds.delete(cid);
       if (at >= 0) cur.splice(at, 0, cid);
     }
   }
   await syncTabGroups(winChromeId, ids);
+  // Chrome may have clamped (pinned zone) or refused (popup window) a move: it wins, so the
+  // tree follows wherever the tabs really are
+  await reconcileTabWindows(ids, [winChromeId]);
 }
 
 // Chrome group membership follows the tree: each tab joins its nearest live group ancestor

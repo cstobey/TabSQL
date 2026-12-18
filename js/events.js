@@ -426,6 +426,7 @@ treeEl.addEventListener('drop', async e => {
                 : state.nodeMap[afterId].order_by + 1;
   const r = await db.moveNode(d.srcId, parentId, orderBy);
   // Tabs must stay inside a window: the background refused a drop outside one
+  if (r?.pinnedParent) setStatus('Pinned tabs cannot have children');
   if (r?.needsWindow && await askNewWindow())
     await db.send('move_to_new_window', { id: d.srcId, parent_id: parentId, order_by: orderBy });
 });

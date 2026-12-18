@@ -21,8 +21,8 @@ def tree_group(db, win_id, cid):
 
 
 class ReconcileTest(DbCase):
-    def reconcile(self, strips):
-        ok, _, _ = run_handler(self.db, lambda d: reconcile_tree_to_strip(d, strips))
+    def reconcile(self, strips, mover=None):
+        ok, _, _ = run_handler(self.db, lambda d: reconcile_tree_to_strip(d, strips, mover))
         self.assertTrue(ok, dump(self.db))
 
     def test_in_order_keeps_nesting(self):
@@ -138,6 +138,31 @@ class ReconcileTest(DbCase):
         self.reconcile({1: [(11, -1), (10, -1)]})
         self.assertEqual(child_ids(db, t['N']), [t['n1']])
         self.assertEqual(strip_order(db, t['W']), [11, 10])
+
+    def test_tab_under_pinned_tab_moves_to_window_level(self):
+        db = self.db
+        t = tree(db, [('W', 'win', tab(1), [('p1', 'tab', tab(10, is_pinned=1), [('c', 'tab', tab(12))]),
+                                           ('p2', 'tab', tab(11, is_pinned=1))])])
+        self.reconcile({1: [(10, -1), (11, -1), (12, -1)]})
+        self.assertEqual(child_ids(db, t['W']), [t['p1'], t['p2'], t['c']])
+        self.assertEqual(strip_order(db, t['W']), [10, 11, 12])
+
+    def test_pinned_mover_gives_up_its_children(self):
+        db = self.db
+        t = tree(db, [('W', 'win', tab(1), [('a', 'tab', tab(10), [('b', 'tab', tab(11)), ('s', 'tab', {'is_open': 0, 'is_saved': 1})]),
+                                           ('z', 'tab', tab(12))])])
+        db.execute('UPDATE node SET is_pinned=1 WHERE id=?', (t['a'],))
+        self.reconcile({1: [(10, -1), (11, -1), (12, -1)]}, mover=10)
+        self.assertEqual(child_ids(db, t['a']), [])
+        self.assertEqual(strip_order(db, t['W']), [10, 11, 12])
+
+    def test_mover_blamed_over_equal_length_run(self):
+        db = self.db
+        t = tree(db, [('W', 'win', tab(1), [('a', 'tab', tab(10), [('a1', 'tab', tab(13))]), ('b', 'tab', tab(11), [('b1', 'tab', tab(14))])])])
+        # strip swapped a and b: b was dragged left; its child b1 must splice, a's must stay
+        self.reconcile({1: [(11, -1), (10, -1), (13, -1), (14, -1)]}, mover=11)
+        self.assertEqual(child_ids(db, t['a']), [t['a1']])
+        self.assertEqual(strip_order(db, t['W']), [11, 10, 13, 14])
 
     def test_fuzz(self):
         rnd = random.Random(7)

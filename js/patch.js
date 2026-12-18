@@ -57,8 +57,11 @@ function makeView(map, index) {
   return { visible, expanded, kids };
 }
 
+// Only children still pointing at `id`: a spliced-out child was re-read with its new
+// parent, and its own subtree must stay cached.
 function dropDescendants(map, index, id) {
   for (const k of index.get(id) ?? []) {
+    if (map[k.id]?.parent_id !== id) continue;
     dropDescendants(map, index, k.id);
     delete map[k.id];
   }
@@ -123,8 +126,8 @@ async function patch({ changed = [], removed = [], reload, stats }) {
   const oldKids = new Map([...parents].map(p => [p, before.kids(p)]));
 
   const map = { ...oldMap };
-  for (const id of removed) { dropDescendants(map, oldIndex, id); delete map[id]; }
   for (const r of rows) map[r.id] = r;
+  for (const id of removed) { dropDescendants(map, oldIndex, id); delete map[id]; }
   setNodes(Object.values(map));
 
   // Rows that just became expanded-and-visible need their subtree from the DB; any

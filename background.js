@@ -6,7 +6,7 @@ import {
 } from './js/bg-db.js';
 import { seg, BOOT_PRUNE_SQL, STRANDS_TABS_SQL } from './js/rules-sql.js';
 import { executeActionRule, applyAutoRules, chromeMoveIntoWin, syncStripToTree, invalidateAutoRules } from './js/bg-rules.js';
-import { initialize, resync, dedupeWindows, graftTabs, updateBadge, reconcileTreeToStrip } from './js/bg-sync.js';
+import { initialize, resync, dedupeWindows, graftTabs, updateBadge, reconcileTreeToStrip, chromeReparentTab } from './js/bg-sync.js';
 import './js/bg-popup.js';
 import { refreshRuleTimers, refreshIfDelayed } from './js/bg-timers.js';
 
@@ -29,21 +29,25 @@ const TREE_COLS = `n.id, n.parent_id, n.node_type, n.is_collapsed, n.is_open, n.
   (SELECT json_group_array(json_object('id', t.id, 'name', t.name, 'color', t.color))
      FROM node_tag nt JOIN tag t ON t.id = nt.tag_id WHERE nt.node_id = n.id) AS tags`;
 
-// Tab index a node would occupy in its window: right after the open tab that precedes
-// it in DFS tree order, else first.
-async function tabIndexFor(winId, nodeId) {
-  return (await sqlQuery(`
-    WITH RECURSIVE d(id, node_type, is_open, chrome_id, position, path) AS (
-      SELECT id, node_type, is_open, chrome_id, position, ${seg('order_by')} FROM node WHERE parent_id=:win
+// Tab index a node would occupy in the window's strip: right after the open tab that
+// precedes it in DFS tree order that is really in this window, else first — but never
+// inside the pinned zone (Chrome would clamp it there anyway).
+async function tabIndexFor(winId, winChromeId, nodeId) {
+  const preds = (await sqlQuery(`
+    WITH RECURSIVE d(id, node_type, is_open, chrome_id, path) AS (
+      SELECT id, node_type, is_open, chrome_id, ${seg('order_by')} FROM node WHERE parent_id=:win
       UNION ALL
-      SELECT n.id, n.node_type, n.is_open, n.chrome_id, n.position, d.path || '/' || ${seg('n.order_by')}
+      SELECT n.id, n.node_type, n.is_open, n.chrome_id, d.path || '/' || ${seg('n.order_by')}
       FROM node n JOIN d ON n.parent_id = d.id
     )
-    SELECT COALESCE((
-      SELECT position + 1 FROM d
-      WHERE node_type='tab' AND is_open=1 AND chrome_id IS NOT NULL AND path < (SELECT path FROM d WHERE id=:id)
-      ORDER BY path DESC LIMIT 1), 0) AS idx`,
-    { ':win': winId, ':id': nodeId }))[0].idx;
+    SELECT chrome_id FROM d
+    WHERE node_type='tab' AND is_open=1 AND chrome_id IS NOT NULL AND path < (SELECT path FROM d WHERE id=:id)
+    ORDER BY path DESC`,
+    { ':win': winId, ':id': nodeId })).map(r => r.chrome_id);
+  const strip = await chrome.tabs.query({ windowId: winChromeId });
+  const ids = strip.map(t => t.id);
+  const pred = preds.find(c => ids.includes(c));
+  return Math.max(pred == null ? 0 : ids.indexOf(pred) + 1, strip.filter(t => t.pinned).length);
 }
 
 // Tabs must live inside a window (STRANDS_TABS_SQL)
@@ -129,6 +133,9 @@ async function handleMessage(cmd, payload) {
       const mnPid = payload.parent_id ?? null;
       // the sidebar asks whether to wrap it in a new window (move_to_new_window) instead
       if (await wouldStrandTabs(mnId, mnPid)) return { ok: true, needsWindow: true };
+      // pinned tabs never parent tabs: Chrome keeps pins in their own zone
+      if (mnPid != null && (await sqlQuery(`SELECT 1 FROM node WHERE id=? AND node_type='tab' AND is_pinned=1`, [mnPid])).length)
+        return { ok: true, pinnedParent: true };
       const oldPid = (await sqlQuery(`SELECT parent_id FROM node WHERE id=?`, [mnId]))[0]?.parent_id;
       await sqlRun(
         `UPDATE node SET parent_id=?, order_by=? - 0.5, updated_at=datetime('now') WHERE id=?`,
@@ -185,7 +192,7 @@ async function handleMessage(cmd, payload) {
         ) SELECT id, is_open, chrome_id FROM anc WHERE node_type='win'`, [id]))[0];
       let tab;
       if (win?.is_open && win.chrome_id) {
-        tab = await chrome.tabs.create({ windowId: win.chrome_id, url: node.url, index: await tabIndexFor(win.id, id) });
+        tab = await chrome.tabs.create({ windowId: win.chrome_id, url: node.url, index: await tabIndexFor(win.id, win.chrome_id, id) });
         chrome.windows.update(win.chrome_id, { focused: true }).catch(() => {});
       } else if (win) {
         const w = await chrome.windows.create({ url: node.url, focused: true, ...await winBounds(win.id) });
@@ -247,6 +254,9 @@ async function handleMessage(cmd, payload) {
         await chrome.tabs.update(row.chrome_id, { pinned });
       }
       await sqlRun(`UPDATE node SET is_pinned=? WHERE id=?`, [pinned ? 1 : 0, nodeId]);
+      // Chrome moves the tab into/out of the pinned zone: the node follows and a pinned
+      // node gives up its children (the echo events then find the tree agreeing)
+      if (row?.chrome_id) await chromeReparentTab(row.chrome_id);
       return { ok: true };
     }
 

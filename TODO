@@ -146,5 +146,20 @@ No JS runtime was available, so only the Python SQL tests (106) ran. Check by ha
     new window node at the drop spot (opened in Chrome only if it holds open tabs); Cancel / Esc / backdrop
     leaves it in place.
 
-5. Additional things:
-looks like when I right click -> open in new window, the tree is putting the new tab under the referer instead of the new window.
+
+5. Links opened from outside Chrome land under the first window in the tree                [S-M]
+------------------------------------------------------------------------
+Symptom: a link opened from another app goes to the window Chrome focuses, but the tree files the tab
+under the first window's node. Cause NOT confirmed. onTabCreated (js/bg-sync.js) trusts tab.windowId and
+parents the tab under ensureWinNode(tab.windowId); nothing in it picks "the first window".
+Suspects, most likely first:
+  1. onCreated's windowId isn't final (Chrome creates, then moves/focuses); a later onAttached/onMoved
+     echo should correct it unless treeAgrees wrongly returns true.
+  2. A stale win chrome_id (Chrome reuses ids; restore adoption / mergeWindow) makes nodeDbId resolve to
+     the wrong win node.
+  3. reconcileWindow / adoptStrayTabs pulls the new tab elsewhere.
+  4. Silent same-URL re-attach in onTabCreated (limited to the window's subtree, so unlikely).
+Plan: temporary console.log in onTabCreated, onTabAttached, chromeReparentTab, reconcileWindow (tab.windowId,
+winNodeId, final treePlacement win_chrome_id, chrome.windows.getLastFocused). Open an external link, read the
+service-worker console, then fix the suspect that shows up (e.g. re-read chrome.tabs.get for the current
+windowId) and add a test/ case. First check: is the tab wrong only in the tree, or in the Chrome strip too?
